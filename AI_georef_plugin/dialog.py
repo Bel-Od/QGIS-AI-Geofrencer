@@ -20,6 +20,8 @@ Layout
   │  [▶ Run]   [Clear Log]          [Open Output]  [Close]   │
   └──────────────────────────────────────────────────────────┘
 """
+from __future__ import annotations
+
 import sys
 import re
 import json

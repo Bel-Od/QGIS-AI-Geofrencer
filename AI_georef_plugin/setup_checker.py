@@ -9,7 +9,6 @@ Safe to import anywhere — has no heavy dependencies of its own.
 from __future__ import annotations
 
 import importlib
-import importlib.metadata
 import importlib.util
 import os
 import shutil
@@ -17,6 +16,11 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    from importlib import metadata as importlib_metadata
+except ImportError:
+    importlib_metadata = None
 
 # Map from Python import name → PyPI distribution name.
 # Only entries that differ from the import name are needed.
@@ -33,6 +37,14 @@ _CONFLICTING_OPENCV_DISTS = [
     "opencv-contrib-python",
     "opencv-contrib-python-headless",
 ]
+
+
+def _supports_plugin_managed_opencv() -> bool:
+    """
+    Avoid pip-managing OpenCV in older QGIS runtimes where wheel resolution can
+    replace QGIS-bundled NumPy with an ABI-incompatible user copy.
+    """
+    return sys.version_info >= (3, 10)
 
 
 def _python_exe() -> str:
@@ -153,8 +165,12 @@ def _try_import(import_name: str, version_attr: str = "__version__") -> tuple[st
     dist_name = _IMPORT_TO_DIST.get(import_name, import_name)
     try:
         importlib.invalidate_caches()
-        ver = importlib.metadata.version(dist_name)
-    except importlib.metadata.PackageNotFoundError:
+        if importlib_metadata is not None:
+            ver = importlib_metadata.version(dist_name)
+        else:
+            mod = importlib.import_module(import_name)
+            ver = str(getattr(mod, version_attr, "installed"))
+    except Exception:
         return "missing", ""
 
     # Package is on disk. Prefer the version string from the live module if loaded.
@@ -345,6 +361,16 @@ def _check_opencv() -> Requirement:
     status, ver, err = _try_live_import("cv2", "__version__")
     if status == "ok":
         msg = "Fast image matching available."
+        install_cmd = ""
+    elif not _supports_plugin_managed_opencv():
+        msg = (
+            "Optional - automatic OpenCV installation is disabled on this older QGIS/Python runtime "
+            "because it can pull in a conflicting NumPy build and break the plugin startup. "
+            "The plugin can still run without OpenCV."
+        )
+        if err:
+            msg = f"{msg} Current import error: {err}"
+        install_cmd = ""
     else:
         msg = (
             "Optional - install a QGIS/Python-compatible OpenCV build for faster image matching. "
@@ -352,10 +378,11 @@ def _check_opencv() -> Requirement:
         )
         if err:
             msg = f"{msg} Current import error: {err}"
+        install_cmd = f'"{_python_exe()}" -m pip install {_OPENCV_PIP_SPEC}'
     return Requirement(
         name="OpenCV (cv2)", key="opencv", status=status, version=ver,
         message=msg,
-        install_cmd=f'"{_python_exe()}" -m pip install {_OPENCV_PIP_SPEC}',
+        install_cmd=install_cmd,
         required=False,
     )
 

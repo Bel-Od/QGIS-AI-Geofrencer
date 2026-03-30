@@ -57,7 +57,7 @@ flowchart LR
 
 ### Core
 
-- QGIS `3.16` or newer
+- QGIS `3.22` or newer
 - A QGIS installation with GDAL available inside QGIS
 - Internet access for OpenAI vision calls and remote WMS services
 
@@ -76,6 +76,7 @@ The plugin checks these from its `Setup` tab:
 Notes:
 
 - GDAL and NumPy are expected to come from QGIS and should not be separately managed through the plugin.
+- Older QGIS runtimes below `3.22` are not supported. The plugin code now targets the Python `3.9+` runtime shipped with QGIS `3.22` and newer.
 - The plugin currently uses the `gpt-4o` model for vision analysis.
 - The code is primarily Windows-oriented, though some path handling includes Linux fallbacks.
 

@@ -1,6 +1,6 @@
 [general]
 name=AI Georeferencer
-qgisMinimumVersion=3.16
+qgisMinimumVersion=3.22
 description=Automatically georeferences engineering plan TIFFs and PDFs using OCR, Vision AI and WMS template matching.
 version=1.0.0
 author=Bel-Od

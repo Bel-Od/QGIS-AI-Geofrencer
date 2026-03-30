@@ -17,6 +17,7 @@ Dependencies (all present in a standard QGIS/OSGeo4W install + extras):
     openai            – pip install openai        (for Vision AI step)
     pyproj            – bundled with QGIS
 """
+from __future__ import annotations
 
 import os
 import sys
@@ -121,6 +122,13 @@ import builtins as _builtins
 _orig_print = _builtins.print
 _LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate at 5 MB to prevent unbounded growth
 
+
+def _unlink_if_exists(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
 def print(*args, **kwargs):
     msg = " ".join(str(a) for a in args)
     _orig_print(msg, **kwargs)
@@ -129,7 +137,7 @@ def print(*args, **kwargs):
         if LOG_FILE.exists() and LOG_FILE.stat().st_size > _LOG_MAX_BYTES:
             _backup = LOG_FILE.with_suffix(".log.1")
             try:
-                _backup.unlink(missing_ok=True)
+                _unlink_if_exists(_backup)
                 LOG_FILE.rename(_backup)
             except Exception:
                 pass
@@ -8541,7 +8549,7 @@ def run_georef(input_path: Path | None = None, input_is_pdf: bool | None = None)
         _wdir = _artifact_dir()
         for _f in _wdir.iterdir():
             if _f.suffix.lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff") and _f.is_file():
-                _f.unlink(missing_ok=True)
+                _unlink_if_exists(_f)
     except Exception:
         pass
 
