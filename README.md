@@ -1,236 +1,219 @@
 # AI Georeferencer for QGIS
 
-AI Georeferencer is a QGIS plugin for georeferencing engineering plan TIFFs and PDFs. It combines OCR, OpenAI vision analysis, coordinate parsing, address-based seeding, and WMS or template matching to place a plan on the map, then lets you review and refine the result inside QGIS.
+AI Georeferencer is a QGIS plugin for georeferencing engineering plan TIFFs and PDFs. It runs in two modes: a lightweight **Simple Mode** that places any image at the correct scale and position using only GDAL and the current QGIS viewport, and an **Advanced Mode** that adds OCR, OpenAI vision analysis, coordinate parsing, address-based seeding, and WMS matching.
 
-The shipped configuration is centered on German planning documents and includes a built-in geopack for North Rhine-Westphalia (NRW), including EPSG:25832 and NRW WMS services. The geopack format is editable, so the plugin can be adapted to other regions.
+The shipped configuration is centred on German planning documents and includes a built-in geopack for North Rhine-Westphalia (NRW). The geopack format is editable, so the plugin can be adapted to other regions.
+
+## Operating Modes
+
+### Simple Mode (default)
+
+Simple Mode starts instantly with no external dependencies beyond GDAL. It is the default on first launch.
+
+- No API key, Tesseract, or internet connection required.
+- No AI processing.
+- Renders the input PDF or TIFF, then writes a GeoTIFF centred on the current QGIS viewport at the scale you enter.
+- The scale can be typed manually or left blank to auto-detect.
+- Ideal for plans where the position and scale are already known.
+
+### Advanced Mode
+
+Advanced Mode loads the full AI pipeline on demand the first time you switch to it. A short loading progress is shown (typically a few seconds).
+
+- OCR via Tesseract extracts text from the plan.
+- OpenAI vision analysis infers scale, title-block fields, and location clues.
+- Candidate generation builds map anchors from coordinates, addresses, parcel references, and prior reviewed results.
+- Validation ranks and refines candidates against configured WMS map sources.
+- Review and training tools record accepted results for future ranking improvements.
+
+The mode toggle is at the top of the **Setup** tab. The selected mode is saved and restored between sessions.
 
 ## Architecture Overview
 
-The plugin uses a hybrid pipeline: deterministic GIS logic handles coordinate parsing, candidate ranking, reprojection, and GeoTIFF output, while AI is used where plan interpretation is ambiguous or incomplete.
+```mermaid
+flowchart TD
+    subgraph Simple Mode
+        S1[Input TIFF / PDF] --> S2[Render to PNG]
+        S2 --> S3[Canvas Centre + Scale]
+        S3 --> S4[GDAL GeoTIFF Write]
+    end
 
-High-level flow:
+    subgraph Advanced Mode
+        A1[Input TIFF / PDF] --> A2[Ingest + OCR + Vision]
+        A2 --> A3[Hint Extraction]
+        A3 --> A4[Candidate Generation]
+        A4 --> A5[WMS Validation + Ranking]
+        A5 --> A6[GDAL GeoTIFF Write]
+    end
 
-1. Input ingest renders PDFs or reads TIFF metadata.
-2. Text extraction combines PDF text layers with OCR.
-3. Vision analysis infers plan type, scale, and title-block location hints.
-4. Candidate generation builds possible map anchors from coordinates, addresses, parcel references, and prior reviewed results.
-5. Matching and refinement compare candidates against configured map sources and write the best georeferenced raster.
-6. Review tools let users accept, reject, or manually adjust the result so later runs can reuse verified placements.
+    S4 --> ADJ[Adjustment Tool]
+    A6 --> ADJ
+
+    ADJ --> OUT[Accepted GeoTIFF in QGIS]
+    OUT --> REV[Review + Persistence]
+    REV -. improves .-> A4
+    REV -. improves .-> A5
+```
+
+### Advanced Mode pipeline stages
+
+1. **Ingest** — renders PDFs or reads TIFF metadata into a working raster.
+2. **Text extraction** — combines the PDF text layer with Tesseract OCR output.
+3. **Vision analysis** — uses GPT-4o to infer scale, plan type, title-block fields, and location clues.
+4. **Hint extraction** — converts raw text into structured signals: coordinates, addresses, road codes, parcel references.
+5. **Candidate generation** — assembles geographic seeds from all signals plus prior reviewed cases.
+6. **Validation and ranking** — evaluates candidates against WMS map services and selects the best placement.
+7. **GeoTIFF output** — writes the georeferenced raster via GDAL and loads it into QGIS.
 
 For engineering notes, module boundaries, and design tradeoffs, see [`ENGINEERING.md`](ENGINEERING.md).
 
-```mermaid
-flowchart LR
-    A[Plan Input<br/>TIFF / PDF] --> B[Ingest Layer]
-    B --> C[Extraction Layer]
-    C --> C1[PDF Text]
-    C --> C2[OCR]
-    C --> C3[Vision Context]
-
-    C1 --> D[Hint Normalization]
-    C2 --> D
-    C3 --> D
-
-    D --> E[Candidate Seed Generation]
-    E --> F[Validation + Ranking]
-    F --> G[Deterministic Georeferencing]
-    G --> H[GeoTIFF Output]
-
-    H --> I[Operator Review]
-    I --> J[Accepted / Rejected / Adjusted Cases]
-    J --> K[Persistence Layer]
-    K --> E
-    K --> F
-```
-
-## What It Does
-
-- Reads TIFF and PDF plan files.
-- Extracts text using the PDF text layer and/or Tesseract OCR.
-- Uses OpenAI vision analysis to infer scale, location hints, plan type, and CRS clues.
-- Builds an initial placement from OCR coordinates, project address, prior accepted results, and candidate ranking.
-- Refines placement against reference map services such as aerial, topographic, cadastral/vector, or OSM-based layers.
-- Writes a georeferenced GeoTIFF and loads it back into QGIS.
-- Lets you accept, reject, or manually adjust the result and reuse reviewed cases for future ranking/training.
-
 ## Requirements
 
-### Core
+### Always required
 
-- QGIS `3.22` or newer
-- A QGIS installation with GDAL available inside QGIS
-- Internet access for OpenAI vision calls and remote WMS services
+- QGIS 3.22 or newer (GDAL and NumPy come from QGIS — do not manage them separately)
+- Python 3.9 or newer (shipped with QGIS 3.22+)
 
-### External Dependencies
+### Advanced Mode only
 
-The plugin checks these from its `Setup` tab:
+The Setup tab checks these and offers one-click pip installation for most:
 
 - `Pillow`
 - `pytesseract`
 - `openai`
-- `PyMuPDF` for PDF input support
-- `OpenCV` optional, but useful for faster image matching
-- Tesseract OCR binary installed on the machine
+- `PyMuPDF` (PDF input support)
+- `OpenCV` (optional, faster image matching)
+- Tesseract OCR binary installed on the system
 - `OPENAI_API_KEY` configured
 
-Notes:
-
-- GDAL and NumPy are expected to come from QGIS and should not be separately managed through the plugin.
-- Older QGIS runtimes below `3.22` are not supported. The plugin code now targets the Python `3.9+` runtime shipped with QGIS `3.22` and newer.
-- The plugin currently uses the `gpt-4o` model for vision analysis.
-- The code is primarily Windows-oriented, though some path handling includes Linux fallbacks.
+> On Windows, the common Tesseract path is `C:\Program Files\Tesseract-OCR\tesseract.exe`. For German plans, install the `deu` language data during the Tesseract setup.
 
 ## Installation
-
-### Install From The Included ZIP
 
 1. Open QGIS.
 2. Go to `Plugins > Manage and Install Plugins`.
 3. Click `Install from ZIP`.
-4. Select [`AI_georef_plugin.zip`].
-5. Install and enable `AI Georeferencer`.
-
+4. Select `AI_georef_plugin.zip`.
+5. Enable `AI Georeferencer`.
 
 ## First-Time Setup
 
 After enabling the plugin:
 
-1. Open the `Auto Georeferencer` button from the QGIS plugins toolbar or menu.
-2. Switch to the `Setup` tab.
-3. Install any missing Python packages from the plugin UI.
-4. Install Tesseract OCR if it is missing.
-5. Confirm the Tesseract executable path if QGIS does not detect it automatically.
-6. Enter and save your `OPENAI_API_KEY`.
+1. Open the **Auto Georeferencer** button from the QGIS toolbar or menu.
+2. The plugin opens in **Simple Mode** — no further setup is needed to use it.
+3. To use Advanced Mode, switch to the **Setup** tab and:
+   - Install any missing Python packages.
+   - Install and configure Tesseract OCR.
+   - Enter and save your `OPENAI_API_KEY`.
+   - Select the radio button **Advanced Mode (AI + OCR + WMS)**.
 
-On Windows, a common Tesseract install path is:
+## How To Use
 
-```text
-C:\Program Files\Tesseract-OCR\tesseract.exe
-```
+### Simple Mode workflow
 
-For best OCR results on German plans, install the German language data (`deu`).
-
-## How To Use The Plugin
-
-### Basic Workflow
-
-1. Open `Auto Georeferencer`.
-2. In the `Run` tab, choose an input file.
+1. Open **Auto Georeferencer** (starts in Simple Mode by default).
+2. In the **Run** tab, browse to your input TIFF or PDF.
 3. Choose an output folder.
-4. Select a `Reference map`.
-5. For accuracy set:
-   - `Scale 1:` to force the plan scale
-   - `Project address:` if the site address is known
-   - `Projection:` if you need a different CRS preset
-6. Click `Run`.
-7. Watch the live log and progress bar.
-8. Review the generated georeferenced TIFF in QGIS.
-9. Use the adjustment tools to refine the output.
-10. The tool stores AI output and reviewed refinements locally so it can improve candidate ranking for similar plans over time.
+4. Enter the plan scale (e.g. `500` for 1:500) or leave blank to auto-detect.
+5. Confirm the projection (defaults to the current QGIS project CRS).
+6. Pan the QGIS canvas to the approximate location where the plan should be placed.
+7. Click **Run**.
+8. The georeferenced TIFF is written and loaded into QGIS, centred on the current viewport.
+9. Use the **Adjustment** tab to fine-tune position, rotation, and scale.
 
-### Input Types
+### Advanced Mode workflow
+
+1. Switch to Advanced Mode from the **Setup** tab.
+2. Fill in the input file, output folder, scale, project address, and projection.
+3. Click **Run** and watch the live log and progress bar.
+4. The pipeline runs OCR, vision analysis, candidate generation, and WMS validation.
+5. The best result is loaded into QGIS and the **Adjustment** tab opens automatically.
+6. Refine placement if needed and click **✓ Accept** in the Adjustment tab footer.
+
+### Input types
 
 - TIFF and TIF are supported directly.
-- PDF is supported when `PyMuPDF` is installed. The plugin renders the PDF, extracts the text layer when available, and supplements it with OCR.
+- PDF is supported when `PyMuPDF` is installed. The plugin renders the PDF to a raster and supplements it with OCR.
 
-### Reference Map Selection
+## Adjustment Tab
 
-The plugin can auto-detect or manually force a reference source. Built-in behavior includes:
+The Adjustment tab opens automatically after a run. It contains:
 
-- aerial imagery
-- topographic mapping
-- cadastral/vector mapping
-- OSM fallback
+- A scrollable panel with numeric inputs for Center E/N, Rotation, Uniform Scale, Scale X/Y, and opacity/display controls.
+- A **North Arrow** collapsible section — click TAIL then HEAD on the plan thumbnail to measure a bearing and apply it to the rotation field.
+- A **GCP Correction** collapsible section — pick ground control points directly on the canvas to correct position, rotation, or distortion.
 
-You can also manage custom map sources from the `Manage...` button. These are stored in `map_sources.json` inside the chosen output folder.
+Fixed at the bottom of the Adjustment tab (always visible, never scrolls away):
 
-### Project Address
+| Button | Action |
+|--------|--------|
+| **↺ Reset** | Restore original placement from the last run |
+| **✕ Cancel** | Close the adjustment tool without saving |
+| **✓ Accept** | Write the corrected geotransform back to the GeoTIFF |
 
-The `Project address` field is important when the plan does not contain enough reliable coordinates. The plugin persists this as `project_address.json` and uses it as a high-priority seed for later runs.
+Both the North Arrow and GCP Correction sections are collapsed by default and expand on click.
 
-### Projection / Geopacks
+## Projection and Geopacks
 
 The plugin ships with a built-in NRW geopack:
 
-- `EPSG:25832 - Germany/NRW (ETRS89 / UTM Zone 32N)`
+- `EPSG:25832 — Germany/NRW (ETRS89 / UTM Zone 32N)`
 - NRW DOP orthophotos
 - NRW DTK topographic WMS
 - NRW ALKIS cadastral/vector WMS
-- NRW parcel API support
+- NRW parcel API
 
-Use the `Geopacks...` button to install additional `.geopack.json` files if you want more regional presets.
+Use the **Geopacks...** button to install additional `.geopack.json` files for other regions. No Python import is needed — geopacks are plain JSON files.
 
-## Review And Adjustment
+## ML Training Tools (Advanced Mode only)
 
-After a run finishes, the plugin can improve later candidate selection through review:
+The **Setup** tab contains an **ML Training Tools** section. These tools are only active in Advanced Mode:
 
-- `Accept Result` marks the output as trusted and stores review metadata.
-- `Reject Result` records that the result was wrong.
-- `Adjust Placement` opens an interactive adjustment tool for translation, rotation, and typed corrections.
+1. Run multiple plans and accept or adjust the results.
+2. Click **Export Dataset** to write `training_dataset.jsonl`, `candidate_labels.jsonl`, and `transform_labels.jsonl` from your reviewed cases.
+3. Click **Retrain Ranker** to train a new `candidate_ranker_model.json` from the exported data (requires at least 5 reviewed cases).
 
-Accepted and corrected results are written into the plugin's review and library data so later runs can benefit from verified placements.
-
-## Training And Ranking
-
-The plugin contains a candidate ranking workflow:
-
-1. Review runs with `Accept Result` or by adjusting placement.
-2. Click `Export Dataset` to build `training_dataset.jsonl`.
-3. Click `Retrain Ranker` to generate a new `candidate_ranker_model.json`.
-
-This is useful if you process many similar plans from the same region or organization.
+Retraining improves candidate ranking for similar plans from the same region or organisation.
 
 ## Output Files
 
-By default the plugin uses a writable user folder under:
+Default output location:
 
-```text
+```
 %USERPROFILE%\AutoGeoref\output
 ```
 
-From the dialog you can choose a different output folder.
+Typical outputs:
 
-Typical outputs include:
+| File | Purpose |
+|------|---------|
+| `*_georef.tif` | Final georeferenced raster (main deliverable) |
+| `run.log` | Full run log |
+| `last_result.json` | Metadata for the most recent result |
+| `project_address.json` | Persisted project address seed |
+| `manual_seed.json` | Manually placed seed for future runs |
+| `map_sources.json` | Custom map source configuration |
+| `training_dataset.jsonl` | Exported training data (Advanced Mode) |
+| `candidate_ranker_model.json` | Trained ranking model (Advanced Mode) |
+| `_work/` | Intermediate working files |
 
-- `*_georef.tif` or `*_rendered_georef.tif`
-- `run.log`
-- `last_result.json`
-- `project_address.json`
-- `manual_seed.json`
-- `map_sources.json`
-- `training_dataset.jsonl`
-- `candidate_ranker_model.json`
-- a `_work` folder with intermediate artifacts
+## Known Scope and Limitations
 
-Only the final georeferenced TIFF is intended as the main deliverable. The JSON and log files support diagnostics, reuse, and ranking or training workflows.
-
-## Recommended Operating Procedure
-
-- Start with a clear TIFF or vector PDF if possible.
-- Set the output folder per project so logs and review artifacts stay together.
-- Provide a specific project address when OCR coordinates are weak or missing.
-- Use the vector/cadastral reference source for fine engineering plans when aerial imagery does not match well.
-- Review each result before trusting it for production use.
-- Retrain the ranker only after you have collected a reasonable number of reviewed cases.
-
-## Known Scope And Limitations
-
-- The shipped configuration is centered on Germany, especially NRW.
-- OpenAI vision features require a valid API key and network access.
-- OCR quality depends heavily on scan quality and Tesseract language data.
+- Simple Mode places the image at the current QGIS viewport centre — pan to the correct location before running.
+- Advanced Mode requires a valid OpenAI API key and network access for vision calls.
+- The shipped configuration is strongest in Germany, especially NRW. Other regions require a matching geopack.
+- OCR quality depends on scan quality and Tesseract language data.
 - WMS refinement depends on reachable external map services.
-- PDF support depends on `PyMuPDF`.
-- The plugin has several persistence and training features, so using a stable per-project output folder is preferable to constantly changing directories.
-
-## Repository Contents
-
-- [`AI_georef_plugin`]
-- [`ENGINEERING.md`](ENGINEERING.md)
-- [`LICENSE`]
+- The plugin is primarily Windows-oriented, though path handling includes Linux fallbacks.
 
 ## Uninstall
 
-1. In QGIS, open `Plugins > Manage and Install Plugins`.
-2. Disable or remove `Auto Georeferencer`.
-3. Optionally use the plugin `Setup` tab cleanup tools to remove installed Python packages, saved keys, `_work` files, and generated plugin data.
-4. Delete the installed `auto_georef_plugin` folder from your QGIS plugins directory if needed.
+1. In QGIS, open `Plugins > Manage and Install Plugins` and remove `AI Georeferencer`.
+2. Optionally use the **Cleanup & Uninstall** section in the Setup tab to remove installed Python packages, the saved API key, work files, and generated data.
+
+## Repository Contents
+
+- [`AI_georef_plugin/`](AI_georef_plugin/) — plugin source
+- [`ENGINEERING.md`](ENGINEERING.md) — architecture and design notes
+- [`LICENSE`](LICENSE)

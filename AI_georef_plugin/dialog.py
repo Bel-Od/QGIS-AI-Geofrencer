@@ -36,7 +36,7 @@ from qgis.PyQt.QtWidgets import (
     QLabel, QPushButton, QTextEdit, QProgressBar,
     QFileDialog, QComboBox, QSizePolicy, QFrame, QLineEdit, QCheckBox, QMessageBox,
     QTabWidget, QWidget, QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea,
-    QAbstractItemView,
+    QAbstractItemView, QRadioButton, QButtonGroup, QApplication,
 )
 
 try:
@@ -134,6 +134,37 @@ class _Worker(QObject):
         except Exception as exc:
             self._ag.print(f"[✗] Unhandled error: {exc}")
         finally:
+            self.finished.emit()
+
+
+class _SimpleWorker(QObject):
+    """Runs a plain callable in a background thread (used for Simple Mode)."""
+    finished = pyqtSignal()
+    log_line = pyqtSignal(str)
+
+    def __init__(self, fn, log_path):
+        super().__init__()
+        self._fn = fn
+        self._log_path = log_path
+
+    def run(self):
+        import builtins as _bt
+        _orig = _bt.print
+        def _capture(*args, **kwargs):
+            msg = " ".join(str(a) for a in args)
+            _orig(msg, **kwargs)
+            try:
+                with open(self._log_path, "a", encoding="utf-8") as _f:
+                    _f.write(msg + "\n")
+            except Exception:
+                pass
+        _bt.print = _capture
+        try:
+            self._fn()
+        except Exception as exc:
+            _capture(f"[✗] Simple mode error: {exc}")
+        finally:
+            _bt.print = _orig
             self.finished.emit()
 
 
@@ -243,6 +274,7 @@ class GeorefDialog(QDialog):
         self._pending_result_meta_dest = None
         self._adj_panel_widget = None
         self._close_when_finished = False
+        self._advanced_loaded = False   # True once auto_georeference is imported
 
         self.setObjectName("autoGeorefDialog")
         self._apply_styles()
@@ -251,17 +283,264 @@ class GeorefDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_log)
 
-        # Defer the heavy import (GDAL/PIL/Tesseract detection) so the dialog
-        # appears immediately instead of hanging for several seconds.
-        QTimer.singleShot(50, self._deferred_import)
+        # Fast startup init (no heavy imports).  Advanced modules are loaded
+        # on-demand when the user switches to Advanced Mode.
+        QTimer.singleShot(50, self._startup_init)
 
-    def _deferred_import(self):
-        """Run after the dialog is visible — imports auto_georeference."""
-        self._lbl_status.setText("Loading plugin…")
-        self._progress.setRange(0, 0)   # pulse
+    def _startup_init(self):
+        """
+        Fast startup path — runs in Simple Mode without importing any heavy
+        modules.  Populates the CRS combo from geopack JSON files and sets
+        the output directory from the default location.
+        """
+        self._lbl_status.setText("Ready")
+        self._progress.setRange(0, _TOTAL_STEPS)
+        self._progress.setValue(0)
+        # Set up output directory (same default as auto_georeference.py)
+        default_root = Path.home() / "AutoGeoref"
+        self._output_dir   = default_root / "output"
+        self._orig_out_dir = self._output_dir
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        self._lbl_output.setText(str(self._output_dir))
+        self.refresh_input_label()
+        # Populate CRS combo from geopack JSON files (no heavy import needed)
+        self._refresh_crs_combo_from_geopacks()
+
+    def _refresh_crs_combo_from_geopacks(self) -> None:
+        """
+        Populate the CRS combo directly from geopack JSON files — no
+        auto_georeference import required.  Falls back to a single EPSG:25832
+        entry if no geopacks are found.
+        """
+        plugin_dir = Path(__file__).resolve().parent
+        geopack_dirs = [
+            plugin_dir / "geopacks",
+            Path.home() / "AutoGeoref" / "geopacks",
+        ]
+        presets: list[tuple[str, str]] = []   # (key, label)
+        for gd in geopack_dirs:
+            if not gd.is_dir():
+                continue
+            for jf in sorted(gd.glob("*.geopack.json")):
+                try:
+                    data = json.loads(jf.read_text(encoding="utf-8"))
+                    for p in data.get("crs_presets", []):
+                        key   = p.get("key", f"epsg_{p.get('epsg', 0)}")
+                        label = p.get("name") or p.get("label") or key
+                        if not any(k == key for k, _ in presets):
+                            presets.append((key, label))
+                except Exception:
+                    pass
+        if not presets:
+            presets = [("epsg_25832", "EPSG:25832 — Germany/NRW (ETRS89 / UTM Zone 32N)")]
+        presets.append(("custom", "Custom EPSG…"))
+
+        saved_key = self._settings.value("crs/preset_key", presets[0][0], type=str)
+        self._combo_crs.blockSignals(True)
+        self._combo_crs.clear()
+        restore_idx = 0
+        for i, (key, label) in enumerate(presets):
+            self._combo_crs.addItem(label, userData=key)
+            if key == saved_key:
+                restore_idx = i
+        self._combo_crs.setCurrentIndex(restore_idx)
+        self._combo_crs.blockSignals(False)
+
+    def _run_simple_mode_inline(self):
+        """
+        Standalone simple-mode georeferencer — uses only GDAL and QGIS iface.
+        No auto_georeference module required.
+
+        Reads canvas centre, applies scale → m/px, builds a north-up
+        geotransform and writes a GeoTIFF.  Called in a background thread
+        via _SimpleWorker so the UI stays responsive.
+
+        Writes log lines to the run.log file (same path the poll-log timer reads).
+        """
+        from pathlib import Path as _Path
+
+        def _log(msg):
+            print(msg)   # captured by _SimpleWorker to run.log
+
+        input_path  = self._current_run_input_path
+        input_is_pdf = bool(self._current_run_input_is_pdf)
+        output_dir  = self._output_dir
+        work_dir    = output_dir / "_work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        # Read scale
+        _scale_text = self._edit_scale.text().strip().replace(".", "").replace(",", "")
         try:
-            # Reload georef_core submodules so QGIS picks up any code changes
-            # made since the last time the module was imported into sys.modules.
+            scale_den = int(_scale_text)
+            if not (100 <= scale_den <= 100_000):
+                scale_den = 1000
+        except (ValueError, AttributeError):
+            scale_den = 1000
+
+        # Read target EPSG from combo (works even without ag module)
+        epsg = 25832
+        try:
+            key = self._combo_crs.currentData()
+            if key == "custom":
+                _ce = self._edit_custom_epsg.text().strip()
+                epsg = int(_ce) if _ce.isdigit() else 25832
+            elif key and key.startswith("epsg_"):
+                epsg = int(key.split("_")[1])
+        except Exception:
+            pass
+
+        _log("=" * 60)
+        _log(f"[Simple Mode] Placing: {_Path(input_path).name}")
+        _log("=" * 60)
+
+        # ------------------------------------------------------------------
+        # 1. Render PDF if needed
+        # ------------------------------------------------------------------
+        if input_is_pdf:
+            try:
+                import fitz
+                dpi = 300
+                doc  = fitz.open(str(input_path))
+                page = doc[0]
+                mat  = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+                pix  = page.get_pixmap(matrix=mat, alpha=False)
+                # fitz does not support TIF output — save as PNG (GDAL reads it fine)
+                rendered = work_dir / (_Path(input_path).stem + "_rendered.png")
+                pix.save(str(rendered))
+                doc.close()
+                work_path = rendered
+                _log(f"[✓] PDF rendered → {rendered}  ({pix.width}×{pix.height} px)")
+            except Exception as exc:
+                _log(f"[✗] PDF render failed: {exc}")
+                return
+        else:
+            work_path = _Path(input_path)
+
+        # ------------------------------------------------------------------
+        # 2. Image dimensions + DPI
+        # ------------------------------------------------------------------
+        try:
+            from osgeo import gdal as _gdal
+        except ImportError:
+            _log("[✗] GDAL not available")
+            return
+
+        ds = _gdal.Open(str(work_path))
+        if ds is None:
+            _log(f"[✗] GDAL cannot open {work_path}")
+            return
+        width_px  = ds.RasterXSize
+        height_px = ds.RasterYSize
+        dpi = 300.0
+        try:
+            md = ds.GetMetadata()
+            for _k in ("TIFFTAG_XRESOLUTION", "TIFFTAG_YRESOLUTION"):
+                _v = md.get(_k)
+                if _v:
+                    _d = float(_v)
+                    if _d > 10:
+                        dpi = _d
+                        break
+        except Exception:
+            pass
+        ds = None
+
+        # ------------------------------------------------------------------
+        # 3. Canvas centre → target CRS
+        # ------------------------------------------------------------------
+        try:
+            from qgis.utils import iface as _iface
+            from qgis.core import (QgsCoordinateReferenceSystem,
+                                   QgsCoordinateTransform,
+                                   QgsProject, QgsPointXY)
+            canvas  = _iface.mapCanvas()
+            extent  = canvas.extent()
+            src_crs = canvas.mapSettings().destinationCrs()
+            cx = (extent.xMinimum() + extent.xMaximum()) / 2.0
+            cy = (extent.yMinimum() + extent.yMaximum()) / 2.0
+            tgt_crs = QgsCoordinateReferenceSystem(f"EPSG:{epsg}")
+            if src_crs.authid() != f"EPSG:{epsg}":
+                xform = QgsCoordinateTransform(src_crs, tgt_crs, QgsProject.instance())
+                pt    = xform.transform(QgsPointXY(cx, cy))
+                center_e, center_n = pt.x(), pt.y()
+            else:
+                center_e, center_n = cx, cy
+        except Exception as exc:
+            _log(f"[✗] Cannot read canvas centre: {exc}")
+            return
+
+        # ------------------------------------------------------------------
+        # 4. Geotransform
+        # ------------------------------------------------------------------
+        mpp      = scale_den * 0.0254 / dpi
+        origin_e = center_e - mpp * (width_px  / 2.0)
+        origin_n = center_n + mpp * (height_px / 2.0)
+        gt       = (origin_e, mpp, 0.0, origin_n, 0.0, -mpp)
+        _log(f"[i] Scale 1:{scale_den}  DPI={dpi:.0f}  → {mpp:.4f} m/px")
+        _log(f"[i] Canvas centre: E={center_e:.0f}  N={center_n:.0f}  (EPSG:{epsg})")
+        _log(f"[i] Image: {width_px}×{height_px} px  "
+             f"≈ {mpp*width_px/1000:.2f}×{mpp*height_px/1000:.2f} km")
+
+        # ------------------------------------------------------------------
+        # 5. Write GeoTIFF
+        # ------------------------------------------------------------------
+        try:
+            from osgeo import osr as _osr
+            srs = _osr.SpatialReference()
+            srs.ImportFromEPSG(epsg)
+            wkt = srs.ExportToWkt()
+        except Exception as exc:
+            _log(f"[✗] CRS setup failed: {exc}")
+            return
+
+        if input_is_pdf:
+            out_name = _Path(input_path).stem + "_rendered_georef.tif"
+        else:
+            out_name = _Path(input_path).stem + "_georef.tif"
+        out_path = work_dir / out_name
+
+        src_ds = _gdal.Open(str(work_path))
+        out_ds = _gdal.GetDriverByName("GTiff").CreateCopy(
+            str(out_path), src_ds,
+            options=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=YES"],
+        )
+        src_ds = None
+        if out_ds is None:
+            _log(f"[✗] Could not write GeoTIFF to {out_path}")
+            return
+        out_ds.SetGeoTransform(gt)
+        out_ds.SetProjection(wkt)
+        out_ds.FlushCache()
+        out_ds = None
+        _log(f"[✓] Writing georeferenced TIFF → {out_path}")
+
+    def _load_advanced_modules(self):
+        """
+        Load the AI backend (auto_georeference + georef_core).
+        Called on-demand when the user switches to Advanced Mode.
+        Shows step-by-step progress so the UI never appears frozen.
+        """
+        if self._advanced_loaded:
+            return
+
+        self._btn_enable_advanced.setEnabled(False)
+        self._btn_enable_advanced.setText("Loading…")
+
+        steps = [
+            (1, 3, "Loading core modules…"),
+            (2, 3, "Loading AI backend…"),
+            (3, 3, "Finishing…"),
+        ]
+
+        def _step(idx):
+            n, total, label = steps[idx]
+            self._lbl_status.setText(label)
+            self._progress.setRange(0, total)
+            self._progress.setValue(n)
+            QApplication.processEvents()
+
+        try:
+            _step(0)
             try:
                 _ms = _import_plugin_module("georef_core.map_sources")
                 importlib.reload(_ms)
@@ -271,17 +550,20 @@ class GeorefDialog(QDialog):
                 sys.modules.setdefault("georef_core.map_sources", _ms)
             except Exception:
                 pass
+
+            _step(1)
             _ag = _import_plugin_module("auto_georeference")
-            self._ag           = importlib.reload(_ag)
+            self._ag = importlib.reload(_ag)
             sys.modules.setdefault("auto_georeference", self._ag)
+
+            _step(2)
             if self._selected_input_path is not None:
-                self._ag.INPUT_PATH = self._selected_input_path
-                self._ag.INPUT_IS_PDF = bool(self._selected_input_is_pdf)
-            self._output_dir   = Path(_ag.OUTPUT_DIR)
-            self._orig_out_dir = Path(_ag.OUTPUT_DIR)
+                self._ag.INPUT_PATH    = self._selected_input_path
+                self._ag.INPUT_IS_PDF  = bool(self._selected_input_is_pdf)
+            self._output_dir   = Path(self._ag.OUTPUT_DIR)
+            self._orig_out_dir = Path(self._ag.OUTPUT_DIR)
             self._lbl_output.setText(str(self._output_dir))
             self.refresh_input_label()
-            # Load map source registry from the output dir (includes user-added sources)
             self._load_map_sources()
             self._refresh_wms_combo()
             self._refresh_crs_combo()
@@ -294,18 +576,25 @@ class GeorefDialog(QDialog):
                         self._edit_address.setText(_addr_data["address"])
                 except Exception:
                     pass
+
+            self._advanced_loaded = True
             self._progress.setRange(0, _TOTAL_STEPS)
             self._progress.setValue(0)
-            self._lbl_status.setText("Ready")
+            self._lbl_status.setText("Ready (Advanced Mode)")
+            self._btn_enable_advanced.setText("Advanced Mode active")
+            self._update_mode_info_label(False)
+
+            # Refresh setup tab (checks for Tesseract, OpenAI key, etc.)
+            reqs = self._refresh_setup_tab()
+            if setup_checker and setup_checker.any_required_missing(reqs):
+                self._tabs.setCurrentWidget(self._tab_setup)
+
         except Exception as exc:
             self._lbl_status.setText(f"⚠️  Load error: {exc}")
             self._progress.setRange(0, 1)
             self._progress.setValue(0)
-
-        # Refresh setup tab and auto-switch to it if required deps are missing
-        reqs = self._refresh_setup_tab()
-        if setup_checker and setup_checker.any_required_missing(reqs):
-            self._tabs.setCurrentWidget(self._tab_setup)
+            self._btn_enable_advanced.setEnabled(True)
+            self._btn_enable_advanced.setText("Retry loading Advanced Mode")
 
     # ------------------------------------------------------------------
     # UI construction
@@ -326,6 +615,22 @@ class GeorefDialog(QDialog):
         subtitle.setObjectName("dialogSubtitle")
         root.addWidget(title)
         root.addWidget(subtitle)
+
+        # Read saved mode — used below to init widgets and info label
+        _saved_simple = self._settings.value("run/simple_mode", True, type=bool)
+
+        # ── Mode info label in Run tab (below subtitle, before the form) ─
+        self._lbl_mode_info = QLabel()
+        self._lbl_mode_info.setObjectName("modeInfo")
+        self._lbl_mode_info.setWordWrap(True)
+        self._lbl_mode_info.setToolTip(
+            "Simple Mode places the image at the canvas centre using only the\n"
+            "scale you enter — no API key, Tesseract, or internet needed.\n\n"
+            "Switch to Advanced Mode in the ⚙ Setup tab to enable AI, OCR\n"
+            "and WMS-based automatic georeferencing."
+        )
+        self._update_mode_info_label(_saved_simple)
+        root.addWidget(self._lbl_mode_info)
 
         # ── form rows ──────────────────────────────────────────────────
         form = QFormLayout()
@@ -356,57 +661,21 @@ class GeorefDialog(QDialog):
         row_out.addWidget(btn_out)
         form.addRow("<b>Output folder:</b>", row_out)
 
-        # Reference map selector (populated dynamically from map_sources registry)
-        wms_row = QHBoxLayout()
-        self._combo_wms = QComboBox()
-        self._combo_wms.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self._combo_wms.setToolTip(
-            "Auto-detect: the script picks the best reference map based on plan content.\n"
-            "Manual: force a specific map source for WMS template matching.\n"
-            "OSM is always available as a fallback.\n"
-            "Click 'Manage…' to add your own WMS sources."
-        )
-        # Populate with built-ins immediately so the combo is usable before
-        # _deferred_import finishes; _refresh_wms_combo() will re-populate later.
-        self._refresh_wms_combo()
-        wms_row.addWidget(self._combo_wms, 1)
-        btn_manage_wms = QPushButton("Manage…")
-        btn_manage_wms.setFixedWidth(75)
-        btn_manage_wms.setToolTip("Add or remove WMS/map sources")
-        btn_manage_wms.clicked.connect(self._open_map_sources_manager)
-        wms_row.addWidget(btn_manage_wms)
-        form.addRow("<b>Reference map:</b>", wms_row)
-
-        # Scale override
+        # Scale override (always visible — required in Simple Mode)
         scale_row = QHBoxLayout()
         self._edit_scale = QLineEdit()
         self._edit_scale.setPlaceholderText("Auto-detect  (e.g. 1000 for 1:1000)")
         self._edit_scale.setMaximumWidth(260)
         self._edit_scale.setToolTip(
             "Leave blank to auto-detect scale from Vision AI / OCR title block.\n"
-            "Type just the denominator, e.g. 500 for 1:500, 1000 for 1:1000."
+            "In Simple Mode: enter the denominator (e.g. 500 for 1:500). "
+            "Defaults to 1:1000 if left blank."
         )
         scale_row.addWidget(self._edit_scale)
         scale_row.addStretch()
         form.addRow("<b>Scale  1:</b>", scale_row)
 
-        # Project address (geocoded seed when canvas is not in the right area)
-        self._edit_address = QLineEdit()
-        self._edit_address.setPlaceholderText(
-            "e.g.  Hauptstraße 5, 57462 Olpe, Deutschland  (leave blank to use canvas position)"
-        )
-        self._edit_address.setToolTip(
-            "Optional project address used as the geographic seed location.\n"
-            "Geocoded via OpenStreetMap Nominatim (no API key needed).\n"
-            "When set, TAKES PRIORITY over the canvas position — use this when\n"
-            "the canvas is not pointing at the plan area.\n"
-            "Leave blank to use the canvas position or previous run result.\n"
-            "Tip: use a specific address (e.g. 'Hauptstraße 5, 57462 Olpe') for\n"
-            "best accuracy; a city name gives only the city-centre position."
-        )
-        form.addRow("<b>Project address:</b>", self._edit_address)
-
-        # CRS / projection selector
+        # CRS / projection selector (always visible)
         crs_row = QHBoxLayout()
         self._combo_crs = QComboBox()
         self._combo_crs.setToolTip(
@@ -426,7 +695,6 @@ class GeorefDialog(QDialog):
         self._edit_custom_epsg.setVisible(False)
         self._edit_custom_epsg.setToolTip("Enter the numeric EPSG code for the target CRS.")
         crs_row.addWidget(self._edit_custom_epsg)
-        form.addRow("<b>Projection:</b>", crs_row)
 
         btn_geopacks = QPushButton("Geopacks…")
         btn_geopacks.setFixedWidth(90)
@@ -437,8 +705,53 @@ class GeorefDialog(QDialog):
         btn_geopacks.clicked.connect(self._open_geopack_manager)
         crs_row.addWidget(btn_geopacks)
 
+        form.addRow("<b>Projection:</b>", crs_row)
+
         self._combo_crs.currentIndexChanged.connect(self._on_crs_changed)
         self._edit_custom_epsg.editingFinished.connect(self._on_custom_epsg_changed)
+
+        # ── AI options container (hidden in Simple Mode) ───────────────
+        self._ai_options_widget = QWidget()
+        ai_form = QFormLayout(self._ai_options_widget)
+        ai_form.setSpacing(6)
+        ai_form.setHorizontalSpacing(14)
+        ai_form.setContentsMargins(0, 0, 0, 0)
+
+        # Reference map selector (populated dynamically from map_sources registry)
+        wms_row = QHBoxLayout()
+        self._combo_wms = QComboBox()
+        self._combo_wms.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._combo_wms.setToolTip(
+            "Auto-detect: the script picks the best reference map based on plan content.\n"
+            "Manual: force a specific map source for WMS template matching.\n"
+            "OSM is always available as a fallback.\n"
+            "Click 'Manage…' to add your own WMS sources."
+        )
+        # Populated later by _load_advanced_modules() → _refresh_wms_combo()
+        self._combo_wms.addItem("Auto-detect", None)
+        wms_row.addWidget(self._combo_wms, 1)
+        btn_manage_wms = QPushButton("Manage…")
+        btn_manage_wms.setFixedWidth(75)
+        btn_manage_wms.setToolTip("Add or remove WMS/map sources")
+        btn_manage_wms.clicked.connect(self._open_map_sources_manager)
+        wms_row.addWidget(btn_manage_wms)
+        ai_form.addRow("<b>Reference map:</b>", wms_row)
+
+        # Project address (geocoded seed when canvas is not in the right area)
+        self._edit_address = QLineEdit()
+        self._edit_address.setPlaceholderText(
+            "e.g.  Hauptstraße 5, 57462 Olpe, Deutschland  (leave blank to use canvas position)"
+        )
+        self._edit_address.setToolTip(
+            "Optional project address used as the geographic seed location.\n"
+            "Geocoded via OpenStreetMap Nominatim (no API key needed).\n"
+            "When set, TAKES PRIORITY over the canvas position — use this when\n"
+            "the canvas is not pointing at the plan area.\n"
+            "Leave blank to use the canvas position or previous run result.\n"
+            "Tip: use a specific address (e.g. 'Hauptstraße 5, 57462 Olpe') for\n"
+            "best accuracy; a city name gives only the city-centre position."
+        )
+        ai_form.addRow("<b>Project address:</b>", self._edit_address)
 
         self._chk_canvas_context = QCheckBox("Use canvas image as Vision context")
         self._chk_canvas_context.setChecked(
@@ -447,7 +760,7 @@ class GeorefDialog(QDialog):
         self._chk_canvas_context.setToolTip(
             "Off by default. Enable only when the plan itself has almost no readable location text."
         )
-        form.addRow("<b>Vision context:</b>", self._chk_canvas_context)
+        ai_form.addRow("<b>Vision context:</b>", self._chk_canvas_context)
 
         self._chk_strict_wms = QCheckBox("Require geometric confirmation for weak WMS matches")
         self._chk_strict_wms.setChecked(
@@ -456,7 +769,7 @@ class GeorefDialog(QDialog):
         self._chk_strict_wms.setToolTip(
             "Recommended. Prevents weak NCC-only consensus from being accepted without patch/feature confirmation."
         )
-        form.addRow("<b>WMS strict:</b>", self._chk_strict_wms)
+        ai_form.addRow("<b>WMS strict:</b>", self._chk_strict_wms)
 
         self._chk_osm_snap = QCheckBox("Snap text-derived seeds to nearby OSM roads/features")
         self._chk_osm_snap.setChecked(
@@ -465,7 +778,7 @@ class GeorefDialog(QDialog):
         self._chk_osm_snap.setToolTip(
             "Uses Overpass/OSM to refine road, street, and landmark seeds to nearby mapped features."
         )
-        form.addRow("<b>OSM snapping:</b>", self._chk_osm_snap)
+        ai_form.addRow("<b>OSM snapping:</b>", self._chk_osm_snap)
 
         self._chk_geocode_debug = QCheckBox("Write detailed geocode candidate logs")
         self._chk_geocode_debug.setChecked(
@@ -474,11 +787,16 @@ class GeorefDialog(QDialog):
         self._chk_geocode_debug.setToolTip(
             "Useful for calibration. Writes top candidate scores and snap decisions into the run log."
         )
-        form.addRow("<b>Seed debug:</b>", self._chk_geocode_debug)
+        ai_form.addRow("<b>Seed debug:</b>", self._chk_geocode_debug)
 
         self._edit_reviewer = QLineEdit()
         self._edit_reviewer.setPlaceholderText("Optional reviewer name")
-        form.addRow("<b>Reviewer:</b>", self._edit_reviewer)
+        ai_form.addRow("<b>Reviewer:</b>", self._edit_reviewer)
+
+        form.addRow(self._ai_options_widget)
+
+        # Initial visibility: hidden in Simple Mode (default)
+        self._ai_options_widget.setVisible(not _saved_simple)
 
         setup_box = QGroupBox("Run Setup")
         setup_layout = QVBoxLayout(setup_box)
@@ -537,9 +855,10 @@ class GeorefDialog(QDialog):
         self._run_scroll.setWidget(self._run_content)
         run_outer_layout.addWidget(self._run_scroll, 1)
 
+        # ── adjustment tab ─────────────────────────────────────────────
         adjust_layout = QVBoxLayout(self._tab_adjust)
-        adjust_layout.setContentsMargins(12, 12, 12, 12)
-        adjust_layout.setSpacing(10)
+        adjust_layout.setContentsMargins(0, 0, 0, 0)
+        adjust_layout.setSpacing(0)
         self._adjust_scroll = QScrollArea(self._tab_adjust)
         self._adjust_scroll.setWidgetResizable(True)
         self._adjust_scroll.setFrameShape(QFrame.NoFrame)
@@ -557,6 +876,31 @@ class GeorefDialog(QDialog):
         self._adjust_scroll.setWidget(self._adjust_content)
         adjust_layout.addWidget(self._adjust_scroll, 1)
 
+        # Fixed (non-scrolling) footer for adjustment actions
+        adj_footer_sep = QFrame()
+        adj_footer_sep.setFrameShape(QFrame.HLine)
+        adj_footer_sep.setFrameShadow(QFrame.Sunken)
+        adjust_layout.addWidget(adj_footer_sep)
+
+        adj_footer_row = QHBoxLayout()
+        adj_footer_row.setContentsMargins(10, 6, 10, 6)
+        adj_footer_row.setSpacing(6)
+        self._adj_btn_reset  = QPushButton("↺ Reset")
+        self._adj_btn_reset.setToolTip("Restore original position and rotation")
+        self._adj_btn_reset.setEnabled(False)
+        self._adj_btn_cancel = QPushButton("✕ Cancel")
+        self._adj_btn_cancel.setToolTip("Exit without saving changes")
+        self._adj_btn_cancel.setEnabled(False)
+        self._adj_btn_accept = QPushButton("✓ Accept")
+        self._adj_btn_accept.setObjectName("acceptButton")
+        self._adj_btn_accept.setToolTip("Save the adjusted placement")
+        self._adj_btn_accept.setEnabled(False)
+        adj_footer_row.addWidget(self._adj_btn_reset)
+        adj_footer_row.addWidget(self._adj_btn_cancel)
+        adj_footer_row.addStretch()
+        adj_footer_row.addWidget(self._adj_btn_accept)
+        adjust_layout.addLayout(adj_footer_row)
+
         # ── setup tab ─────────────────────────────────────────────────
         self._build_setup_tab()
 
@@ -571,53 +915,15 @@ class GeorefDialog(QDialog):
         self._log.setPalette(pal)
         run_layout.addWidget(self._log, 1)
 
-        review_row = QHBoxLayout()
-        self._btn_accept = QPushButton("Accept Result")
-        self._btn_accept.clicked.connect(self._mark_accepted)
-        self._btn_accept.setEnabled(False)
-        self._btn_review = QPushButton("Needs Review")
-        self._btn_review.clicked.connect(self._mark_review_required)
-        self._btn_review.setEnabled(False)
-        self._btn_adjust = QPushButton("↕ Adjust Placement")
-        self._btn_adjust.setToolTip(
-            "Interactively drag and rotate the georeferenced TIFF on the map canvas.\n"
-            "Left-drag: translate  |  green handle / right-drag: rotate  |  Shift+wheel: fine rotation\n"
-            "Use the Adjustment tab for typed center, absolute rotation, scale, opacity, and Fast/Full TIFF display.\n"
-            "Accept to write the corrected geotransform back to the file."
-        )
-        self._btn_adjust.setObjectName("accentButton")
-        self._btn_adjust.setEnabled(False)
-        self._btn_adjust.clicked.connect(self._launch_adjustment_tool)
-        self._btn_export = QPushButton("Export Dataset")
-        self._btn_export.setToolTip(
-            "Export reviewed case bundles to training_dataset.jsonl plus lightweight\n"
-            "candidate_labels.jsonl and transform_labels.jsonl supervision files.\n"
-            "Run this before 'Retrain Ranker' to include the latest reviews."
-        )
-        self._btn_export.clicked.connect(self._export_training_dataset)
-        self._btn_retrain = QPushButton("Retrain Ranker")
-        self._btn_retrain.setToolTip(
-            "Retrain the candidate-ranking model from the exported training dataset.\n"
-            "Click 'Export Dataset' first, then retrain.\n"
-            "Requires at least 5 reviewed cases."
-        )
-        self._btn_retrain.setObjectName("primaryButton")
-        self._btn_retrain.clicked.connect(self._retrain_ranker)
-        review_row.addWidget(self._btn_accept)
-        review_row.addWidget(self._btn_review)
-        review_row.addWidget(self._btn_adjust)
-        review_row.addStretch()
-        review_row.addWidget(self._btn_export)
-        review_row.addWidget(self._btn_retrain)
-        run_layout.addLayout(review_row)
 
-        # ── button row ────────────────────────────────────────────────
-        line2 = QFrame()
-        line2.setFrameShape(QFrame.HLine)
-        line2.setFrameShadow(QFrame.Sunken)
-        root.addWidget(line2)
+        # Fixed (non-scrolling) footer for Run tab actions
+        run_footer_sep = QFrame()
+        run_footer_sep.setFrameShape(QFrame.HLine)
+        run_footer_sep.setFrameShadow(QFrame.Sunken)
+        run_outer_layout.addWidget(run_footer_sep)
 
         row_btn = QHBoxLayout()
+        row_btn.setContentsMargins(6, 6, 6, 6)
         self._btn_run = QPushButton("▶  Run")
         self._btn_run.setObjectName("primaryButton")
         self._btn_run.setFixedHeight(32)
@@ -629,7 +935,6 @@ class GeorefDialog(QDialog):
         self._btn_stop.setFixedHeight(32)
         self._btn_stop.setMinimumWidth(80)
         self._btn_stop.setEnabled(False)
-        self._set_review_buttons_enabled(self._latest_case_bundle_path is not None)
         self._btn_stop.clicked.connect(self._stop)
 
         btn_clear = QPushButton("Clear Log")
@@ -647,7 +952,7 @@ class GeorefDialog(QDialog):
         row_btn.addStretch()
         row_btn.addWidget(self._btn_open)
         row_btn.addWidget(btn_close)
-        root.addLayout(row_btn)
+        run_outer_layout.addLayout(row_btn)
 
         self.refresh_input_label()
 
@@ -666,6 +971,56 @@ class GeorefDialog(QDialog):
         layout = QVBoxLayout(self._setup_content)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
+
+        # ── Mode toggle banner (top of Setup tab) ─────────────────────
+        _saved_simple = self._settings.value("run/simple_mode", True, type=bool)
+
+        mode_frame = QFrame()
+        mode_frame.setObjectName("modeBanner")
+        mode_frame.setFrameShape(QFrame.StyledPanel)
+        mode_frame.setStyleSheet(
+            "#modeBanner { background: #e8f4e8; border: 1px solid #a0c8a0; border-radius: 4px; }"
+        )
+        mode_layout = QHBoxLayout(mode_frame)
+        mode_layout.setContentsMargins(10, 8, 10, 8)
+        mode_layout.setSpacing(14)
+
+        self._radio_simple = QRadioButton("Simple Mode")
+        self._radio_simple.setToolTip(
+            "Places the image centred on the current QGIS viewport at the\n"
+            "scale you enter. No API key, Tesseract, or internet required."
+        )
+        self._radio_simple.setChecked(_saved_simple)
+
+        self._radio_advanced = QRadioButton("Advanced Mode  (AI + OCR + WMS)")
+        self._radio_advanced.setToolTip(
+            "Full AI pipeline: OCR, Vision AI, WMS validation.\n"
+            "Requires OpenAI API key, Tesseract, and internet access.\n"
+            "Modules are loaded on first switch — expect a short delay."
+        )
+        self._radio_advanced.setChecked(not _saved_simple)
+
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.addButton(self._radio_simple,   0)
+        self._mode_group.addButton(self._radio_advanced, 1)
+        self._mode_group.buttonClicked.connect(self._on_mode_changed)
+
+        self._btn_enable_advanced = QPushButton("Load Advanced Modules")
+        self._btn_enable_advanced.setFixedWidth(180)
+        self._btn_enable_advanced.setToolTip("Load AI / OCR / WMS modules now (takes a few seconds).")
+        self._btn_enable_advanced.setVisible(not _saved_simple)
+        self._btn_enable_advanced.clicked.connect(self._load_advanced_modules)
+
+        mode_layout.addWidget(self._radio_simple)
+        mode_layout.addWidget(self._radio_advanced)
+        mode_layout.addWidget(self._btn_enable_advanced)
+        mode_layout.addStretch()
+        layout.addWidget(mode_frame)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        layout.addWidget(sep)
 
         hdr = QLabel("<b>System Requirements</b>")
         sub = QLabel(
@@ -803,6 +1158,43 @@ class GeorefDialog(QDialog):
         self._setup_log.setFont(QFont("Courier New", 8))
         self._setup_log.setPlaceholderText("pip output appears here …")
         layout.addWidget(self._setup_log)
+
+        # ── ML Training Tools section ─────────────────────────────────
+        ml_box = QGroupBox("ML Training Tools")
+        ml_layout = QVBoxLayout(ml_box)
+
+        ml_note = QLabel(
+            "After reviewing georeferenced results, export the reviewed cases as a training dataset "
+            "and optionally retrain the candidate-ranking model to improve future results."
+        )
+        ml_note.setWordWrap(True)
+        ml_layout.addWidget(ml_note)
+
+        self._btn_export = QPushButton("Export Dataset")
+        self._btn_export.setToolTip(
+            "Export reviewed case bundles to training_dataset.jsonl plus lightweight\n"
+            "candidate_labels.jsonl and transform_labels.jsonl supervision files.\n"
+            "Run this before 'Retrain Ranker' to include the latest reviews."
+        )
+        self._btn_export.clicked.connect(self._export_training_dataset)
+
+        self._btn_retrain = QPushButton("Retrain Ranker")
+        self._btn_retrain.setToolTip(
+            "Retrain the candidate-ranking model from the exported training dataset.\n"
+            "Click 'Export Dataset' first, then retrain.\n"
+            "Requires at least 5 reviewed cases."
+        )
+        self._btn_retrain.setObjectName("primaryButton")
+        self._btn_retrain.clicked.connect(self._retrain_ranker)
+
+        ml_btn_row = QHBoxLayout()
+        ml_btn_row.setSpacing(8)
+        ml_btn_row.addWidget(self._btn_export)
+        ml_btn_row.addWidget(self._btn_retrain)
+        ml_btn_row.addStretch()
+        ml_layout.addLayout(ml_btn_row)
+
+        layout.addWidget(ml_box)
 
         # ── Uninstall / Cleanup section ───────────────────────────────
         uninstall_box = QGroupBox("Cleanup && Uninstall")
@@ -1109,28 +1501,36 @@ class GeorefDialog(QDialog):
 
     # ------------------------------------------------------------------
     def refresh_input_label(self):
-        if self._ag is None:
-            self._lbl_input.setText("Loading…")
-            self._btn_run.setEnabled(False)
-            return
-        p = self._selected_input_path or self._ag.INPUT_PATH
+        # In simple mode _ag may not be loaded yet — that's fine.
+        # Only show an auto-discovered path when the user hasn't chosen one
+        # AND the file actually exists on disk.
+        p = self._selected_input_path
+        if p is None and self._ag is not None:
+            candidate = self._ag.INPUT_PATH
+            if candidate is not None and Path(candidate).exists():
+                p = candidate
+
         if p:
             self._lbl_input.setText(str(p))
             self._lbl_input.setStyleSheet("")
         else:
-            self._lbl_input.setText(
-                "No PDF or TIFF found in plan/  —  use Browse to select one")
-            self._lbl_input.setStyleSheet("color: #ff6b6b;")
+            self._lbl_input.setText("Please select an input file (TIFF or PDF)")
+            self._lbl_input.setStyleSheet("color: gray;")
         self._btn_run.setEnabled(p is not None)
 
     # ------------------------------------------------------------------
     # Browse slots
     # ------------------------------------------------------------------
     def _browse_input(self):
-        if self._ag is None:
-            return
-        start = (str(self._ag.INPUT_PATH.parent)
-                 if self._ag.INPUT_PATH else str(self._ag.PLAN_FOLDER))
+        # Determine a sensible starting directory without requiring _ag
+        start = str(Path.home())
+        if self._selected_input_path is not None:
+            start = str(self._selected_input_path.parent)
+        elif self._ag is not None:
+            if self._ag.INPUT_PATH and Path(self._ag.INPUT_PATH).exists():
+                start = str(Path(self._ag.INPUT_PATH).parent)
+            elif hasattr(self._ag, "PLAN_FOLDER"):
+                start = str(self._ag.PLAN_FOLDER)
         path, _ = QFileDialog.getOpenFileName(
             self, "Select input plan file", start,
             "Plans (*.tif *.tiff *.pdf);;All files (*)"
@@ -1138,10 +1538,11 @@ class GeorefDialog(QDialog):
         if not path:
             return
         p = Path(path)
-        self._selected_input_path = p
+        self._selected_input_path   = p
         self._selected_input_is_pdf = p.suffix.lower() == ".pdf"
-        self._ag.INPUT_PATH   = p
-        self._ag.INPUT_IS_PDF = self._selected_input_is_pdf
+        if self._ag is not None:
+            self._ag.INPUT_PATH   = p
+            self._ag.INPUT_IS_PDF = self._selected_input_is_pdf
         self.refresh_input_label()
 
     def _browse_output(self):
@@ -1229,6 +1630,33 @@ class GeorefDialog(QDialog):
 
         # Apply saved preset to the backend immediately
         self._apply_crs_preset(saved_key, saved_custom)
+
+    def _update_mode_info_label(self, is_simple: bool) -> None:
+        """Refresh the ⓘ mode info label shown in the Run tab."""
+        if is_simple:
+            self._lbl_mode_info.setText(
+                "ⓘ  Mode: <b>Simple</b> — image placed at canvas centre using scale only.  "
+                "<i>Switch to Advanced Mode in the ⚙ Setup tab for AI georeferencing.</i>"
+            )
+            self._lbl_mode_info.setStyleSheet("color: #555; padding: 2px 0;")
+        else:
+            self._lbl_mode_info.setText(
+                "ⓘ  Mode: <b>Advanced</b> — full AI + OCR + WMS pipeline active."
+            )
+            self._lbl_mode_info.setStyleSheet("color: #226622; padding: 2px 0;")
+
+    def _on_mode_changed(self, btn) -> None:
+        """Handle Simple ↔ Advanced radio switch."""
+        is_simple = (self._mode_group.id(btn) == 0)
+        self._settings.setValue("run/simple_mode", is_simple)
+        self._ai_options_widget.setVisible(not is_simple)
+        self._btn_enable_advanced.setVisible(not is_simple)
+        self._update_mode_info_label(is_simple)
+        if is_simple:
+            self._lbl_status.setText("Ready (Simple Mode)")
+        else:
+            if not self._advanced_loaded:
+                self._load_advanced_modules()
 
     def _on_crs_changed(self, _index: int) -> None:
         """Called when the user selects a different CRS from the dropdown."""
@@ -1546,23 +1974,99 @@ class GeorefDialog(QDialog):
     # Run
     # ------------------------------------------------------------------
     def _run(self):
-        if self._ag is None or (self._thread and self._thread.isRunning()):
+        is_simple = self._radio_simple.isChecked()
+
+        # Block double-runs
+        if self._thread and self._thread.isRunning():
             return
 
+        # Advanced Mode requires the backend to be loaded first
+        if not is_simple and self._ag is None:
+            QMessageBox.warning(self, "Not ready",
+                "Advanced modules are still loading. Please wait.")
+            return
+
+        # Validate input
+        run_input_path = self._selected_input_path
+        if not is_simple and run_input_path is None and self._ag is not None:
+            run_input_path = self._ag.INPUT_PATH
+        if run_input_path is None:
+            QMessageBox.warning(self, "No input file",
+                "Please select an input file (TIFF or PDF) before running.")
+            return
+
+        run_input_is_pdf = (
+            self._selected_input_is_pdf
+            if self._selected_input_path is not None
+            else (run_input_path is not None and Path(run_input_path).suffix.lower() == ".pdf")
+        )
+
+        # Persist CRS selection
+        _preset_key = self._combo_crs.currentData() or "epsg_25832"
+        self._settings.setValue("crs/preset_key", _preset_key)
+        if _preset_key == "custom":
+            self._settings.setValue("crs/custom_epsg", self._edit_custom_epsg.text().strip())
+
+        # Set expected output name for _on_finished
+        self._current_run_input_path    = run_input_path
+        self._current_run_input_is_pdf  = bool(run_input_is_pdf)
+        if run_input_path is not None:
+            if self._current_run_input_is_pdf:
+                self._expected_result_name = f"{Path(run_input_path).stem}_rendered_georef.tif"
+            else:
+                self._expected_result_name = f"{Path(run_input_path).stem}_georef.tif"
+        else:
+            self._expected_result_name = None
+
+        # Prepare work dir and log file
+        work_dir = self._output_dir / "_work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        log_file = work_dir / "run.log"
+        log_file.write_text("", encoding="utf-8")
+        self._log_pos      = 0
+        self._current_step = 0
+        self._latest_case_bundle_path = None
+        self._latest_result_path = None
+        self._log.clear()
+        self._set_review_buttons_enabled(False)
+        self._progress.setRange(0, 0)   # indeterminate pulse
+        self._progress.setValue(0)
+        self._lbl_status.setText("Starting…")
+        self._btn_run.setEnabled(False)
+        self._btn_run.setText("⏳ Running…")
+        self._btn_stop.setEnabled(True)
+
+        # ── Simple Mode path ──────────────────────────────────────────
+        if is_simple:
+            self._thread = QThread()
+            self._worker = _SimpleWorker(
+                fn       = self._run_simple_mode_inline,
+                log_path = str(log_file),
+            )
+            self._worker.moveToThread(self._thread)
+            self._thread.started.connect(self._worker.run)
+            self._worker.finished.connect(self._thread.quit)
+            self._worker.finished.connect(self._on_finished)
+            self._thread.start()
+            self._timer.start(400)
+            return
+
+        # ── Advanced Mode path ────────────────────────────────────────
         try:
             self._ag = importlib.reload(self._ag)
         except Exception as exc:
             self._lbl_status.setText(f"Reload error: {exc}")
+            self._btn_run.setEnabled(True)
+            self._btn_run.setText("▶  Run")
+            self._btn_stop.setEnabled(False)
             return
 
-        if self._selected_input_path is not None:
-            self._ag.INPUT_PATH = self._selected_input_path
-            self._ag.INPUT_IS_PDF = bool(self._selected_input_is_pdf)
+        self._ag.INPUT_PATH    = run_input_path
+        self._ag.INPUT_IS_PDF  = bool(run_input_is_pdf)
+        self._ag.SIMPLE_MODE   = False
 
-        # Apply user WMS choice (currentData() stores the source id, None = auto)
         wms_key = self._combo_wms.currentData()
-        self._ag.WMS_CONFIG_OVERRIDE = wms_key   # None = auto-detect
-        # Inject user-added sources so select_wms_config() can resolve them
+        self._ag.WMS_CONFIG_OVERRIDE = wms_key
         try:
             from georef_core.map_sources import as_wms_configs
             user_sources = {k: v for k, v in self._map_sources.items() if not v.builtin}
@@ -1570,7 +2074,6 @@ class GeorefDialog(QDialog):
         except Exception:
             pass
 
-        # Apply user scale override (blank = auto-detect)
         _scale_text = self._edit_scale.text().strip().replace(".", "").replace(",", "")
         try:
             _scale_val = int(_scale_text)
@@ -1579,104 +2082,43 @@ class GeorefDialog(QDialog):
             self._ag.SCALE_OVERRIDE = None
 
         self._ag.USE_QGIS_CANVAS_VISION_CONTEXT = self._chk_canvas_context.isChecked()
-        self._ag.STRICT_WMS_VALIDATION = self._chk_strict_wms.isChecked()
-        self._ag.ENABLE_OSM_VECTOR_SNAPPING = self._chk_osm_snap.isChecked()
-        self._ag.GEOCODE_DEBUG = self._chk_geocode_debug.isChecked()
+        self._ag.STRICT_WMS_VALIDATION          = self._chk_strict_wms.isChecked()
+        self._ag.ENABLE_OSM_VECTOR_SNAPPING     = self._chk_osm_snap.isChecked()
+        self._ag.GEOCODE_DEBUG                  = self._chk_geocode_debug.isChecked()
         self._settings.setValue("vision/use_canvas_context", self._chk_canvas_context.isChecked())
-        self._settings.setValue("wms/strict_validation", self._chk_strict_wms.isChecked())
-        self._settings.setValue("seed/osm_snap", self._chk_osm_snap.isChecked())
-        self._settings.setValue("seed/geocode_debug", self._chk_geocode_debug.isChecked())
-        # Persist CRS selection
-        _preset_key = self._combo_crs.currentData() or "epsg_25832"
-        self._settings.setValue("crs/preset_key", _preset_key)
-        if _preset_key == "custom":
-            self._settings.setValue("crs/custom_epsg", self._edit_custom_epsg.text().strip())
-        if self._chk_canvas_context.isChecked():
-            QMessageBox.warning(
-                self,
-                "Canvas Context Enabled",
-                "Canvas image context is enabled. This can bias location inference toward the current viewport instead of the plan. Disable it unless the plan has almost no readable location text.",
-            )
-        if not self._chk_strict_wms.isChecked():
-            QMessageBox.warning(
-                self,
-                "Strict WMS Disabled",
-                "Strict WMS validation is disabled. Weak matches are more likely to be accepted. This is not recommended for production runs.",
-            )
+        self._settings.setValue("wms/strict_validation",     self._chk_strict_wms.isChecked())
+        self._settings.setValue("seed/osm_snap",             self._chk_osm_snap.isChecked())
+        self._settings.setValue("seed/geocode_debug",        self._chk_geocode_debug.isChecked())
 
-        # Save project address to file before run (so derive_auto_seed can read it)
+        if self._chk_canvas_context.isChecked():
+            QMessageBox.warning(self, "Canvas Context Enabled",
+                "Canvas image context is enabled. This can bias location inference toward the "
+                "current viewport instead of the plan.")
+        if not self._chk_strict_wms.isChecked():
+            QMessageBox.warning(self, "Strict WMS Disabled",
+                "Strict WMS validation is disabled. Weak matches are more likely to be accepted.")
+
         _addr_text = self._edit_address.text().strip()
         _addr_file = self._orig_out_dir / "project_address.json"
         try:
-            _addr_data = {
-                "enabled": bool(_addr_text),
-                "address": _addr_text,
-                "notes": (
-                    "Set enabled=true and enter any address, place name, or area description. "
-                    "Geocoded via OpenStreetMap Nominatim. Used when QGIS canvas is unavailable."
-                ),
-            }
             _addr_file.write_text(
-                json.dumps(_addr_data, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+                json.dumps({"enabled": bool(_addr_text), "address": _addr_text}, indent=2,
+                           ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 
-        # Intermediates → _work/; only *_georef.tif goes to output_dir
-        work_dir = self._output_dir / "_work"
-        work_dir.mkdir(parents=True, exist_ok=True)
         self._ag.OUTPUT_DIR           = work_dir
-        self._ag.LOG_FILE             = work_dir / "run.log"
+        self._ag.LOG_FILE             = log_file
         self._ag.MANUAL_SEED_FILE     = self._orig_out_dir / "manual_seed.json"
         self._ag.LAST_RESULT_FILE     = self._orig_out_dir / "last_result.json"
         self._ag.GEOREF_LIBRARY_FILE  = self._orig_out_dir / "georef_library.json"
         self._ag.PROJECT_ADDRESS_FILE = _addr_file
-
-        self._ag.LOG_FILE.write_text("", encoding="utf-8")
-        self._log_pos      = 0
-        self._current_step = 0
-        self._latest_case_bundle_path = None
-        self._latest_result_path = None
-        self._log.clear()
-        self._set_review_buttons_enabled(False)
-
-        self._progress.setRange(0, 0)   # indeterminate / pulse
-        self._progress.setValue(0)
-        self._lbl_status.setText("Starting…")
-        self._btn_run.setEnabled(False)
-        self._btn_run.setText("⏳ Running…")
-        self._btn_stop.setEnabled(True)
-
-        # Reset cancellation flag so a fresh run is never pre-cancelled
         self._ag._CANCEL_FLAG.clear()
-
-        # Capture canvas on the main thread (canvas.grab() is not thread-safe)
         self._ag.CANVAS_INFO_OVERRIDE = self._ag.get_qgis_canvas_info()
-        # Prevent load_in_qgis() from being called inside the worker thread —
-        # this dialog handles layer loading on the main thread after the run.
         self._ag.SKIP_AUTO_LAYER_LOAD = True
 
-        run_input_path = self._selected_input_path or self._ag.INPUT_PATH
-        run_input_is_pdf = (
-            self._selected_input_is_pdf
-            if self._selected_input_path is not None
-            else self._ag.INPUT_IS_PDF
-        )
-        self._current_run_input_path = run_input_path
-        self._current_run_input_is_pdf = bool(run_input_is_pdf)
-        if run_input_path is not None:
-            if self._current_run_input_is_pdf:
-                self._expected_result_name = f"{Path(run_input_path).stem}_rendered_georef.tif"
-            else:
-                self._expected_result_name = f"{Path(run_input_path).stem}_georef.tif"
-        else:
-            self._expected_result_name = None
         self._thread = QThread()
-        self._worker = _Worker(
-            self._ag,
-            input_path=run_input_path,
-            input_is_pdf=run_input_is_pdf,
-        )
+        self._worker = _Worker(self._ag, input_path=run_input_path, input_is_pdf=run_input_is_pdf)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.finished.connect(self._thread.quit)
@@ -1704,9 +2146,10 @@ class GeorefDialog(QDialog):
         self._poll_log()   # final flush
 
         # Restore OUTPUT_DIR to the original folder so that if the dialog is
-        # re-opened (or the module re-imported), _deferred_import doesn't see
+        # re-opened (or the module re-imported), _load_advanced_modules doesn't see
         # the _work subdir and create nested _work/_work folders.
-        self._ag.OUTPUT_DIR = self._orig_out_dir
+        if self._ag is not None:
+            self._ag.OUTPUT_DIR = self._orig_out_dir
 
         work_dir  = self._output_dir / "_work"
         delivered = []
@@ -1829,6 +2272,8 @@ class GeorefDialog(QDialog):
     # ------------------------------------------------------------------
     def _log_library_accuracy(self):
         """Compare AI pipeline result to library ground truth and log the delta."""
+        if self._radio_simple.isChecked():
+            return
         if self._current_run_input_path is None:
             return
         try:
@@ -1865,7 +2310,12 @@ class GeorefDialog(QDialog):
     # ------------------------------------------------------------------
     def _poll_log(self):
         try:
-            text = self._ag.LOG_FILE.read_text(encoding="utf-8", errors="replace")
+            log_path = (
+                self._ag.LOG_FILE
+                if self._ag is not None
+                else self._output_dir / "_work" / "run.log"
+            )
+            text = log_path.read_text(encoding="utf-8", errors="replace")
         except Exception:
             return
         new = text[self._log_pos:]
@@ -1940,12 +2390,7 @@ class GeorefDialog(QDialog):
         return f"{Path(self._current_run_input_path).stem}_case_bundle.json"
 
     def _set_review_buttons_enabled(self, enabled: bool):
-        self._btn_accept.setEnabled(enabled)
-        self._btn_review.setEnabled(enabled)
-        self._btn_adjust.setEnabled(
-            enabled and self._latest_result_path is not None
-            and GeorefAdjustmentTool is not None
-        )
+        pass  # review buttons removed; adjustment launched automatically after run
 
     def _show_adjustment_tab(self):
         layout = getattr(self, "_adjust_content_layout", None)
@@ -1956,12 +2401,36 @@ class GeorefDialog(QDialog):
         if self._adj_panel_widget is None and _AdjustmentPanel is not None:
             self._adj_panel_widget = _AdjustmentPanel(self._adjust_content)
             self._adj_panel_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            # Hide the panel's own action buttons — they live in the dialog footer instead
+            self._adj_panel_widget.btn_reset.hide()
+            self._adj_panel_widget.btn_cancel.hide()
+            self._adj_panel_widget.btn_accept.hide()
             layout.insertWidget(0, self._adj_panel_widget)
             layout.setStretchFactor(self._adj_panel_widget, 1)
         if self._adjust_placeholder is not None:
             self._adjust_placeholder.hide()
         if self._adj_panel_widget is not None:
             self._adj_panel_widget.show()
+            # Wire the dialog footer buttons to the panel's action buttons
+            panel = self._adj_panel_widget
+            self._adj_btn_reset.setEnabled(True)
+            self._adj_btn_cancel.setEnabled(True)
+            self._adj_btn_accept.setEnabled(True)
+            try:
+                self._adj_btn_reset.clicked.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                self._adj_btn_cancel.clicked.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                self._adj_btn_accept.clicked.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            self._adj_btn_reset.clicked.connect(panel.btn_reset.click)
+            self._adj_btn_cancel.clicked.connect(panel.btn_cancel.click)
+            self._adj_btn_accept.clicked.connect(panel.btn_accept.click)
         return self._adj_panel_widget
 
     def _hide_adjustment_tab(self):
@@ -1971,6 +2440,10 @@ class GeorefDialog(QDialog):
             self._adj_panel_widget.hide()
         if self._adjust_placeholder is not None:
             self._adjust_placeholder.show()
+        # Disable footer buttons — no active adjustment session
+        self._adj_btn_reset.setEnabled(False)
+        self._adj_btn_cancel.setEnabled(False)
+        self._adj_btn_accept.setEnabled(False)
 
     def _case_bundle_path(self):
         if self._latest_case_bundle_path and Path(self._latest_case_bundle_path).exists():
@@ -1995,6 +2468,8 @@ class GeorefDialog(QDialog):
             return None
 
     def _save_review(self, review: dict):
+        if self._radio_simple.isChecked():
+            return
         case_path = self._case_bundle_path()
         if case_path is None:
             QMessageBox.warning(self, "No Case Bundle", "No case bundle was found for the latest run.")
@@ -2084,8 +2559,9 @@ class GeorefDialog(QDialog):
             return
         try:
             from georef_core.library import update_library
-        except Exception as exc:
-            self._append_log(f"[~] Library update skipped (import error): {exc}\n")
+        except Exception:
+            if not self._radio_simple.isChecked():
+                self._append_log("[~] Library update skipped — georef_core not loaded.\n")
             return
         ctx = self._read_bundle_context()
         try:
@@ -2152,6 +2628,8 @@ class GeorefDialog(QDialog):
         })
 
     def _export_training_dataset(self):
+        if self._radio_simple.isChecked():
+            return
         try:
             from georef_core.training_export import (
                 export_review_label_datasets,
@@ -2192,17 +2670,8 @@ class GeorefDialog(QDialog):
             QMessageBox.warning(self, "Export Error", f"Could not export training dataset: {exc}")
 
     def _retrain_ranker(self):
-        """
-        Retrain the candidate LinearRanker from the exported training dataset.
-
-        Workflow:
-          1. Load training_dataset.jsonl from the output directory.
-          2. Check that at least 5 labelled examples exist.
-          3. Report baseline accuracy (heuristic ranking, no model).
-          4. Train a new LinearRanker via stochastic gradient descent.
-          5. Report trained top-1 accuracy on the same dataset.
-          6. Save the model to output/candidate_ranker_model.json.
-        """
+        if self._radio_simple.isChecked():
+            return
         try:
             from georef_core.ranker_training import (
                 load_ranking_examples,

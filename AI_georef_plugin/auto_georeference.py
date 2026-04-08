@@ -158,14 +158,8 @@ TARGET_EPSG: int = 25832
 # The key is read at import time.  If it is missing, Vision AI calls will fail
 # with a clear error rather than silently using a stale or shared key.
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-if not OPENAI_API_KEY:
-    import warnings as _warnings
-    _warnings.warn(
-        "OPENAI_API_KEY environment variable is not set. "
-        "Vision AI (GPT-4o) calls will fail. "
-        "Set it before running: set OPENAI_API_KEY=sk-...",
-        stacklevel=1,
-    )
+# API key absence is only relevant when actually running Vision AI — no
+# warning at import time so Simple Mode can load this module silently.
 
 # OpenAI model to use for vision analysis
 OPENAI_MODEL = "gpt-4o"
@@ -359,6 +353,13 @@ SKIP_AUTO_LAYER_LOAD = False
 STRICT_WMS_VALIDATION = True
 ENABLE_OSM_VECTOR_SNAPPING = True
 GEOCODE_DEBUG = False
+
+# ---------------------------------------------------------------------------
+# SIMPLE MODE — skips all AI/OCR/WMS processing and directly places the
+# image centered on the current QGIS canvas viewport.
+# SCALE_OVERRIDE must be set (or a 1:1000 default is used).
+# ---------------------------------------------------------------------------
+SIMPLE_MODE = False
 
 # User-supplied scale denominator override (set by the plugin dialog).
 # None = auto-detect from Vision AI / OCR / title block scan.
@@ -8538,6 +8539,132 @@ def persist_case_bundle_for_run(
 
 
 # ---------------------------------------------------------------------------
+# SIMPLE MODE WORKER – no AI/OCR/WMS; places image at canvas centre
+# ---------------------------------------------------------------------------
+def simple_georeference(input_path: Path, input_is_pdf: bool = False) -> Path | None:
+    """
+    Place *input_path* centered on the current QGIS canvas viewport with no
+    AI, OCR, or WMS processing.
+
+    Scale is taken from SCALE_OVERRIDE (dialog scale field).  If that is not
+    set a 1:1000 default is used so something always appears on screen.
+
+    The output GeoTIFF is written to OUTPUT_DIR and its path is returned.
+    Returns None on failure.
+    """
+    if not HAS_GDAL:
+        print("[!] GDAL not available – cannot write GeoTIFF")
+        return None
+
+    print("=" * 60)
+    print(f"[Simple Mode] Placing: {input_path.name}")
+    print("=" * 60)
+
+    # ------------------------------------------------------------------
+    # 1. Resolve the raster to work with (render PDF if needed)
+    # ------------------------------------------------------------------
+    if input_is_pdf:
+        if not HAS_FITZ:
+            print("[✗] pymupdf not installed – cannot render PDF")
+            return None
+        print(f"[~] Rendering PDF at {PDF_RENDER_DPI} DPI …")
+        rendered_tif = _artifact_path(input_path.stem + "_rendered.tif")
+        work_path = render_pdf_to_tiff_cached(input_path, dest_path=rendered_tif)
+        print(f"[✓] PDF rendered → {work_path}")
+    else:
+        work_path = input_path
+
+    # ------------------------------------------------------------------
+    # 2. Image dimensions + DPI from the source file
+    # ------------------------------------------------------------------
+    ds = gdal.Open(str(work_path))
+    if ds is None:
+        print(f"[!] GDAL cannot open {work_path}")
+        return None
+    width_px  = ds.RasterXSize
+    height_px = ds.RasterYSize
+
+    # Try to read DPI from GDAL metadata
+    dpi = 300.0  # sensible default
+    try:
+        md = ds.GetMetadata()
+        for key in ("TIFFTAG_XRESOLUTION", "TIFFTAG_YRESOLUTION"):
+            val = md.get(key)
+            if val:
+                parsed_dpi = float(val)
+                if parsed_dpi > 10:
+                    dpi = parsed_dpi
+                    break
+    except Exception:
+        pass
+    ds = None  # close
+
+    # ------------------------------------------------------------------
+    # 3. Scale → metres per pixel
+    # ------------------------------------------------------------------
+    scale_den = SCALE_OVERRIDE if (SCALE_OVERRIDE and 100 <= SCALE_OVERRIDE <= 100_000) else 1000
+    mpp = scale_den * 0.0254 / dpi
+    print(f"[i] Scale 1:{scale_den}  DPI={dpi:.0f}  → {mpp:.4f} m/px")
+    print(f"[i] Image size: {width_px} × {height_px} px  "
+          f"≈ {mpp * width_px / 1000:.2f} × {mpp * height_px / 1000:.2f} km")
+
+    # ------------------------------------------------------------------
+    # 4. Canvas centre as placement anchor
+    # ------------------------------------------------------------------
+    canvas_info = CANVAS_INFO_OVERRIDE or {}
+    center_e = canvas_info.get("center_easting")
+    center_n = canvas_info.get("center_northing")
+    if center_e is None or center_n is None:
+        print("[!] No canvas centre available – cannot place image in Simple Mode")
+        return None
+    print(f"[i] Canvas centre: E={center_e:.0f}  N={center_n:.0f}  (EPSG:{TARGET_EPSG})")
+
+    # ------------------------------------------------------------------
+    # 5. Build axis-aligned geotransform centred on canvas centre
+    # ------------------------------------------------------------------
+    origin_e = center_e - mpp * (width_px  / 2.0)
+    origin_n = center_n + mpp * (height_px / 2.0)
+    gt = (origin_e, mpp, 0.0, origin_n, 0.0, -mpp)
+    print(f"[i] Geotransform: origin=({origin_e:.0f}, {origin_n:.0f})  mpp={mpp:.4f}")
+
+    # ------------------------------------------------------------------
+    # 6. Write output GeoTIFF
+    # ------------------------------------------------------------------
+    if input_is_pdf:
+        out_name = input_path.stem + "_rendered_georef.tif"
+    else:
+        out_name = input_path.stem + "_georef.tif"
+    out_path = _artifact_path(out_name)
+
+    try:
+        from osgeo import osr
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(TARGET_EPSG)
+        wkt = srs.ExportToWkt()
+    except Exception as exc:
+        print(f"[!] CRS setup failed: {exc}")
+        return None
+
+    driver = gdal.GetDriverByName("GTiff")
+    src_ds = gdal.Open(str(work_path))
+    out_ds = driver.CreateCopy(
+        str(out_path), src_ds,
+        options=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=YES"],
+    )
+    src_ds = None
+    if out_ds is None:
+        print(f"[!] Could not create output GeoTIFF at {out_path}")
+        return None
+    out_ds.SetGeoTransform(gt)
+    out_ds.SetProjection(wkt)
+    out_ds.FlushCache()
+    out_ds = None
+
+    print(f"[✓] Simple mode GeoTIFF written → {out_path}")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
 # MAIN WORKER – all heavy work lives here, safe to run in a thread
 # ---------------------------------------------------------------------------
 def run_georef(input_path: Path | None = None, input_is_pdf: bool | None = None):
@@ -8560,6 +8687,13 @@ def run_georef(input_path: Path | None = None, input_is_pdf: bool | None = None)
 
     if active_input_path is None:
         print(f"[✗] No PDF or TIFF found in {PLAN_FOLDER}")
+        return
+
+    # ------------------------------------------------------------------
+    # SIMPLE MODE: bypass all AI/OCR/WMS, place image at canvas centre
+    # ------------------------------------------------------------------
+    if SIMPLE_MODE:
+        simple_georeference(active_input_path, active_input_is_pdf)
         return
 
     print("=" * 60)

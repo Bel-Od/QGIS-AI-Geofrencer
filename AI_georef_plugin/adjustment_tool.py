@@ -657,6 +657,57 @@ class _PlanOverlayItem(QgsMapCanvasItem):
 
 
 # ---------------------------------------------------------------------------
+# Collapsible section widget
+# ---------------------------------------------------------------------------
+
+class _CollapsibleSection(QWidget):
+    """
+    A section with a clickable header button that shows/hides its content.
+    Header shows ▶ (collapsed) or ▼ (expanded) plus a title.
+    """
+
+    def __init__(self, title: str, expanded: bool = True, parent=None):
+        super().__init__(parent)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(2)
+
+        self._toggle_btn = QPushButton()
+        self._toggle_btn.setCheckable(True)
+        self._toggle_btn.setChecked(expanded)
+        self._toggle_btn.setFlat(True)
+        self._toggle_btn.setStyleSheet(
+            "QPushButton { text-align:left; font-weight:bold; padding:4px 6px; }"
+        )
+        self._toggle_btn.clicked.connect(self._on_toggle)
+        self._layout.addWidget(self._toggle_btn)
+
+        self._content = QWidget()
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(8, 4, 0, 4)
+        self._content_layout.setSpacing(6)
+        self._layout.addWidget(self._content)
+
+        self._title = title
+        self._set_arrow(expanded)
+        self._content.setVisible(expanded)
+
+    def _set_arrow(self, expanded: bool):
+        arrow = "▼" if expanded else "▶"
+        self._toggle_btn.setText(f"{arrow}  {self._title}")
+
+    def _on_toggle(self, checked: bool):
+        self._set_arrow(checked)
+        self._content.setVisible(checked)
+
+    def addWidget(self, widget):
+        self._content_layout.addWidget(widget)
+
+    def addLayout(self, layout):
+        self._content_layout.addLayout(layout)
+
+
+# ---------------------------------------------------------------------------
 # Floating control panel
 # ---------------------------------------------------------------------------
 
@@ -689,45 +740,89 @@ class _AdjustmentPanel(QWidget):
         self.setStyleSheet("")
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 14, 14, 14)
-        outer.setSpacing(10)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
 
-        self._lbl_title = QLabel("Placement Adjustment")
-        self._lbl_title.setObjectName("panelTitle")
-        outer.addWidget(self._lbl_title)
+        # ── 1. Actions (top — always visible) ─────────────────────────
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(4)
+        self.btn_reset  = QPushButton("↺ Reset")
+        self.btn_reset.setToolTip("Restore original position and rotation")
+        self.btn_cancel = QPushButton("✕ Cancel")
+        self.btn_cancel.setToolTip("Exit without saving changes")
+        self.btn_accept = QPushButton("✓ Accept")
+        self.btn_accept.setObjectName("acceptButton")
+        self.btn_accept.setToolTip("Save the adjusted placement")
+        btn_row.addWidget(self.btn_reset)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_accept)
+        outer.addLayout(btn_row)
 
-        self._lbl_subtitle = QLabel(
-            "Refine the overlay with direct numeric inputs for position, rotation, and scale."
-        )
-        self._lbl_subtitle.setObjectName("panelSubtitle")
-        self._lbl_subtitle.setWordWrap(True)
-        outer.addWidget(self._lbl_subtitle)
+        # thin separator
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        outer.addWidget(sep)
 
-        # Mode hint
-        self._lbl_mode = QLabel(
-            "Drag: translate  |  ● rotate  |  ■ pivot  |  Shift+wheel: ±1°"
-        )
-        self._lbl_mode.setObjectName("modeHint")
-        outer.addWidget(self._lbl_mode)
-        self._lbl_mode.setText(
-            "Drag: translate  |  rotate handle/right-drag  |  pivot handle  |  Shift+wheel: +/-1 deg"
-        )
+        # ── 2. Display controls (compact single row) ───────────────────
+        display_row = QHBoxLayout()
+        display_row.setSpacing(6)
+        opac_lbl = QLabel("Opacity:")
+        opac_lbl.setFixedWidth(50)
+        self._slider = _ClickFocusSlider(Qt.Horizontal)
+        self._slider.setRange(0, 100)
+        self._slider.setValue(50)
+        self._slider.setMaximumWidth(100)
+        self._slider.setToolTip("Overlay opacity (0 = transparent, 100 = opaque)")
+        self._lbl_opac = QLabel("50%")
+        self._lbl_opac.setFixedWidth(30)
+        self._slider.valueChanged.connect(self._on_opacity_changed)
+        sep_v = QFrame()
+        sep_v.setFrameShape(QFrame.VLine)
+        sep_v.setFrameShadow(QFrame.Sunken)
+        self._rb_preview = QRadioButton("Fast")
+        self._rb_full = QRadioButton("Full TIFF")
+        self._rb_preview.setChecked(True)
+        self._rb_preview.toggled.connect(self._on_display_mode_changed)
+        self._rb_full.toggled.connect(self._on_display_mode_changed)
+        display_row.addWidget(opac_lbl)
+        display_row.addWidget(self._slider)
+        display_row.addWidget(self._lbl_opac)
+        display_row.addWidget(sep_v)
+        display_row.addWidget(self._rb_preview)
+        display_row.addWidget(self._rb_full)
+        display_row.addStretch()
+        outer.addLayout(display_row)
 
-        # Delta readout
+        self._lbl_quality = QLabel("Using a down-scaled overlay for smoother interaction.")
+        self._lbl_quality.setWordWrap(True)
+        self._lbl_quality.setStyleSheet("color:#888; font-size:10px;")
+        outer.addWidget(self._lbl_quality)
+
+        # ── 3. Delta readout (single line) ────────────────────────────
         self._lbl_delta = QLabel(
-            "ΔE:   +0.0 m\nΔN:   +0.0 m\nΔrot: +0.000°\nSx:   1.0000\nSy:   1.0000"
+            "ΔE: +0.0 m   ΔN: +0.0 m   Δrot: +0.000°   Rot: +0.000°"
         )
         self._lbl_delta.setObjectName("metricCard")
+        self._lbl_delta.setToolTip("Live offset and rotation from original placement")
         outer.addWidget(self._lbl_delta)
-        self._lbl_delta.setText(
-            "Delta E:   +0.0 m\nDelta N:   +0.0 m\nDelta rot: +0.000 deg\nRotation:  +0.000 deg\nSx:        1.0000\nSy:        1.0000"
-        )
 
-        transform_box = QGroupBox("Transform")
+        # ── 4. Mode hint ───────────────────────────────────────────────
+        self._lbl_mode = QLabel(
+            "Drag: translate  |  rotate handle / right-drag  |  pivot handle  |  Shift+wheel: ±1°"
+        )
+        self._lbl_mode.setObjectName("modeHint")
+        self._lbl_mode.setWordWrap(True)
+        self._lbl_mode.setStyleSheet("color:#888; font-size:10px;")
+        outer.addWidget(self._lbl_mode)
+
+        # ── 5. Transform group ─────────────────────────────────────────
+        transform_box = QGroupBox("Position && Rotation")
         transform_layout = QGridLayout(transform_box)
         transform_layout.setHorizontalSpacing(8)
-        transform_layout.setVerticalSpacing(8)
-        center_lbl = QLabel("Center E")
+        transform_layout.setVerticalSpacing(6)
+
         self._spin_center_e = _ClickFocusSpinBox()
         self._spin_center_e.setDecimals(2)
         self._spin_center_e.setRange(-10000000.0, 10000000.0)
@@ -742,13 +837,11 @@ class _AdjustmentPanel(QWidget):
         self._spin_center_n.setMaximumWidth(120)
         self._spin_center_n.setToolTip("Center Northing")
         self._spin_center_n.valueChanged.connect(self._on_center_changed)
-        center_n_lbl = QLabel("Center N")
-        transform_layout.addWidget(center_lbl, 0, 0)
+        transform_layout.addWidget(QLabel("Center E"), 0, 0)
         transform_layout.addWidget(self._spin_center_e, 0, 1)
-        transform_layout.addWidget(center_n_lbl, 0, 2)
+        transform_layout.addWidget(QLabel("Center N"), 0, 2)
         transform_layout.addWidget(self._spin_center_n, 0, 3)
 
-        rot_lbl = QLabel("Rotation")
         self._spin_rotation = _ClickFocusSpinBox()
         self._spin_rotation.setDecimals(3)
         self._spin_rotation.setRange(-360.0, 360.0)
@@ -756,10 +849,9 @@ class _AdjustmentPanel(QWidget):
         self._spin_rotation.setMaximumWidth(120)
         self._spin_rotation.setToolTip("Absolute rotation from the original image orientation")
         self._spin_rotation.valueChanged.connect(self._on_rotation_changed)
-        transform_layout.addWidget(rot_lbl, 1, 0)
+        transform_layout.addWidget(QLabel("Rotation"), 1, 0)
         transform_layout.addWidget(self._spin_rotation, 1, 1)
 
-        scale_lbl = QLabel("Uniform scale")
         self._spin_scale = _ClickFocusSpinBox()
         self._spin_scale.setDecimals(4)
         self._spin_scale.setRange(0.0001, 1000000.0)
@@ -767,10 +859,9 @@ class _AdjustmentPanel(QWidget):
         self._spin_scale.setMaximumWidth(90)
         self._spin_scale.setToolTip("Uniform map units per pixel")
         self._spin_scale.valueChanged.connect(self._on_uniform_scale_changed)
-        transform_layout.addWidget(scale_lbl, 1, 2)
+        transform_layout.addWidget(QLabel("Uniform scale"), 1, 2)
         transform_layout.addWidget(self._spin_scale, 1, 3)
 
-        axis_x_lbl = QLabel("Scale X")
         self._spin_scale_x = _ClickFocusSpinBox()
         self._spin_scale_x.setDecimals(4)
         self._spin_scale_x.setRange(0.0001, 1000000.0)
@@ -785,27 +876,24 @@ class _AdjustmentPanel(QWidget):
         self._spin_scale_y.setMaximumWidth(90)
         self._spin_scale_y.setToolTip("Row-axis map units per pixel")
         self._spin_scale_y.valueChanged.connect(self._on_axis_scale_changed)
-        axis_y_lbl = QLabel("Scale Y")
-        transform_layout.addWidget(axis_x_lbl, 2, 0)
+        transform_layout.addWidget(QLabel("Scale X"), 2, 0)
         transform_layout.addWidget(self._spin_scale_x, 2, 1)
-        transform_layout.addWidget(axis_y_lbl, 2, 2)
+        transform_layout.addWidget(QLabel("Scale Y"), 2, 2)
         transform_layout.addWidget(self._spin_scale_y, 2, 3)
         outer.addWidget(transform_box)
 
-        # ── North Arrow ────────────────────────────────────────────────
-        north_box = QGroupBox("North Arrow")
-        north_layout = QVBoxLayout(north_box)
-        north_layout.setSpacing(6)
+        # ── 6. North Arrow (collapsible, collapsed by default) ─────────
+        north_section = _CollapsibleSection("North Arrow", expanded=False)
 
         north_info = QLabel(
             "Click TAIL then HEAD on the thumbnail to measure the bearing."
         )
         north_info.setWordWrap(True)
-        north_layout.addWidget(north_info)
+        north_section.addWidget(north_info)
 
         self._north_picker = ZoomableNorthArrowPickerWidget()
         self._north_picker.angle_measured.connect(self._on_north_angle)
-        north_layout.addWidget(self._north_picker, alignment=Qt.AlignHCenter)
+        north_section.addWidget(self._north_picker)
 
         north_result_row = QHBoxLayout()
         self._lbl_north_angle = QLabel("Measured angle: —")
@@ -815,14 +903,12 @@ class _AdjustmentPanel(QWidget):
         north_result_row.addWidget(self._lbl_north_angle)
         north_result_row.addStretch()
         north_result_row.addWidget(self._btn_apply_north)
-        north_layout.addLayout(north_result_row)
-        outer.addWidget(north_box)
+        north_section.addLayout(north_result_row)
+        outer.addWidget(north_section)
         self._last_north_angle: float | None = None
 
-        # ── GCP Correction ─────────────────────────────────────────────
-        gcp_box = QGroupBox("GCP Correction")
-        gcp_layout = QVBoxLayout(gcp_box)
-        gcp_layout.setSpacing(6)
+        # ── 7. GCP Correction (collapsible, collapsed by default) ──────
+        gcp_section = _CollapsibleSection("GCP Correction", expanded=False)
 
         gcp_info = QLabel(
             "Pick control points to correct position, rotation and distortion.\n"
@@ -830,7 +916,7 @@ class _AdjustmentPanel(QWidget):
             "Poly-1: 3+ GCPs, Poly-2: 6+ GCPs, TPS: 3+ GCPs (all resample pixels)."
         )
         gcp_info.setWordWrap(True)
-        gcp_layout.addWidget(gcp_info)
+        gcp_section.addWidget(gcp_info)
 
         self._gcp_table = QTableWidget(0, 4)
         self._gcp_table.setHorizontalHeaderLabels(["Px X", "Px Y", "World E", "World N"])
@@ -838,7 +924,7 @@ class _AdjustmentPanel(QWidget):
         self._gcp_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._gcp_table.setMinimumHeight(100)
         self._gcp_table.setMaximumHeight(150)
-        gcp_layout.addWidget(self._gcp_table)
+        gcp_section.addWidget(self._gcp_table)
 
         gcp_btn_row = QHBoxLayout()
         gcp_btn_row.setSpacing(4)
@@ -864,7 +950,7 @@ class _AdjustmentPanel(QWidget):
         gcp_btn_row.addWidget(self._btn_remove_gcp)
         gcp_btn_row.addWidget(self._btn_clear_markers)
         gcp_btn_row.addStretch()
-        gcp_layout.addLayout(gcp_btn_row)
+        gcp_section.addLayout(gcp_btn_row)
 
         gcp_apply_row = QHBoxLayout()
         gcp_apply_row.setSpacing(6)
@@ -882,71 +968,12 @@ class _AdjustmentPanel(QWidget):
         gcp_apply_row.addWidget(self._combo_warp)
         gcp_apply_row.addStretch()
         gcp_apply_row.addWidget(self._btn_apply_gcp)
-        gcp_layout.addLayout(gcp_apply_row)
+        gcp_section.addLayout(gcp_apply_row)
 
         self._lbl_gcp_status = QLabel("")
         self._lbl_gcp_status.setWordWrap(True)
-        gcp_layout.addWidget(self._lbl_gcp_status)
-        outer.addWidget(gcp_box)
-
-        # ── Display ────────────────────────────────────────────────────
-        view_box = QGroupBox("Display")
-        view_layout = QVBoxLayout(view_box)
-        view_layout.setSpacing(8)
-
-        opac_row = QHBoxLayout()
-        opac_row.setSpacing(4)
-        opac_lbl = QLabel("Opacity:")
-        opac_lbl.setFixedWidth(54)
-        self._slider = _ClickFocusSlider(Qt.Horizontal)
-        self._slider.setRange(0, 100)
-        self._slider.setValue(50)
-        self._slider.setMaximumWidth(110)
-        self._slider.setToolTip("Overlay opacity (0 = transparent, 100 = opaque)")
-        self._lbl_opac = QLabel("50%")
-        self._lbl_opac.setFixedWidth(30)
-        self._slider.valueChanged.connect(self._on_opacity_changed)
-        opac_row.addWidget(opac_lbl)
-        opac_row.addWidget(self._slider)
-        opac_row.addWidget(self._lbl_opac)
-        view_layout.addLayout(opac_row)
-
-        quality_row = QHBoxLayout()
-        quality_row.setSpacing(6)
-        quality_lbl = QLabel("Display:")
-        quality_lbl.setFixedWidth(54)
-        self._rb_preview = QRadioButton("Fast")
-        self._rb_full = QRadioButton("Full TIFF")
-        self._rb_preview.setChecked(True)
-        self._rb_preview.toggled.connect(self._on_display_mode_changed)
-        self._rb_full.toggled.connect(self._on_display_mode_changed)
-        quality_row.addWidget(quality_lbl)
-        quality_row.addWidget(self._rb_preview)
-        quality_row.addWidget(self._rb_full)
-        quality_row.addStretch()
-        view_layout.addLayout(quality_row)
-
-        self._lbl_quality = QLabel("Using a down-scaled overlay for smoother interaction.")
-        self._lbl_quality.setWordWrap(True)
-        self._lbl_quality.setStyleSheet("color:#665a47;")
-        view_layout.addWidget(self._lbl_quality)
-        outer.addWidget(view_box)
-
-        # ── Actions ────────────────────────────────────────────────────
-        actions_box = QGroupBox("Actions")
-        actions_layout = QVBoxLayout(actions_box)
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(4)
-        self.btn_reset  = QPushButton("Reset")
-        self.btn_cancel = QPushButton("Cancel")
-        self.btn_accept = QPushButton("✓ Accept")
-        self.btn_accept.setObjectName("acceptButton")
-        btn_row.addWidget(self.btn_reset)
-        btn_row.addWidget(self.btn_cancel)
-        btn_row.addStretch()
-        btn_row.addWidget(self.btn_accept)
-        actions_layout.addLayout(btn_row)
-        outer.addWidget(actions_box)
+        gcp_section.addWidget(self._lbl_gcp_status)
+        outer.addWidget(gcp_section)
 
         self.adjustSize()
 
@@ -1092,12 +1119,8 @@ class _AdjustmentPanel(QWidget):
 
     def update_delta(self, delta_e: float, delta_n: float, delta_rot: float, abs_rot: float):
         self._lbl_delta.setText(
-            f"Delta E:   {delta_e:+.1f} m\n"
-            f"Delta N:   {delta_n:+.1f} m\n"
-            f"Delta rot: {delta_rot:+.3f} deg\n"
-            f"Rotation:  {abs_rot:+.3f} deg\n"
-            f"Sx:        {self._spin_scale_x.value():.4f}\n"
-            f"Sy:        {self._spin_scale_y.value():.4f}"
+            f"ΔE: {delta_e:+.1f} m   ΔN: {delta_n:+.1f} m   "
+            f"Δrot: {delta_rot:+.3f}°   Rot: {abs_rot:+.3f}°"
         )
 
     def set_pose_values(self, center_e: float, center_n: float, rotation_deg: float):

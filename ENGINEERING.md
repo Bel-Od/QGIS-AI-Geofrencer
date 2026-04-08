@@ -1,8 +1,146 @@
 # Engineering Overview
 
-This document describes the current runtime structure of AI Georeferencer and the main tradeoffs behind it. It complements the user-facing setup and usage guidance in `README.md`.
+This document describes the runtime structure, module responsibilities, and main design tradeoffs of AI Georeferencer. It complements the user-facing guidance in `README.md`.
 
-The diagram below uses the same high-level flow shown in the README, but expands the internal responsibilities that sit behind each stage.
+## Two operating modes
+
+The plugin exposes two distinct execution paths selected by a radio button at the top of the Setup tab.
+
+### Simple Mode
+
+Simple Mode is the default on first launch. It has no dependency on `auto_georeference.py` or `georef_core` and requires only GDAL, PyMuPDF (optional for PDF), and the QGIS canvas API.
+
+Execution path:
+
+1. If input is PDF, render page 0 to a PNG using `fitz.Pixmap` (PyMuPDF). PNG is used as the intermediate format because PyMuPDF's `save()` does not support TIFF output.
+2. Open the rendered PNG with GDAL to read pixel dimensions and DPI.
+3. Read the canvas centre from `iface.mapCanvas()` and transform it to the output CRS via `QgsCoordinateTransform`.
+4. Compute metres-per-pixel: `mpp = scale_denominator × 0.0254 / dpi`.
+5. Build a 6-element GDAL geotransform: `origin_e = centre_e − mpp × (W / 2)`.
+6. Write the output GeoTIFF via `gdal.GetDriverByName("GTiff").CreateCopy()`.
+7. Load the result into QGIS as a raster layer.
+
+Simple Mode runs in a `_SimpleWorker` background thread that captures `print()` output to `run.log` so the log poll timer can display it in the UI.
+
+### Advanced Mode
+
+Advanced Mode loads `auto_georeference` and `georef_core` lazily — only when the user switches to Advanced Mode for the first time in a session. A three-step loading progress is shown in the UI during import.
+
+In Advanced Mode, `dialog._run()` dispatches to `ag.run_georef()` using the existing `_Worker` background thread, identical to the pre-Simple-Mode behaviour.
+
+## Module layout
+
+```
+AI_georef_plugin/
+├── plugin.py               QGIS plugin entry point
+├── dialog.py               Main QDialog — UI, mode switching, run dispatch, adjustment tool host
+├── adjustment_tool.py      QgsMapTool for interactive placement refinement
+├── auto_georeference.py    Advanced Mode orchestration and run_georef() entry point
+└── georef_core/            Reusable pipeline modules (Advanced Mode only)
+    ├── pipeline.py         End-to-end modular pipeline assembly
+    ├── ingest.py           Source preparation (PDF render, TIFF metadata)
+    ├── extract_text.py     PDF text layer + OCR merge
+    ├── extract_vision.py   OpenAI vision analysis
+    ├── text_parsing.py     Scale extraction, coordinate parsing, OCR normalization
+    ├── location_hints.py   Structured hint extraction (addresses, parcels, road codes)
+    ├── candidate_generation.py  Geographic seed assembly and scoring
+    ├── ranker.py           Candidate re-ranking (learned model or heuristic)
+    ├── ranker_training.py  Model training from reviewed examples
+    ├── library.py          Verified placement library for seed reuse
+    ├── review.py           Review state management
+    ├── persistence.py      Case bundle read/write
+    └── map_sources.py      WMS / map source configuration
+```
+
+## dialog.py structure
+
+`dialog.py` contains the full UI and is the central coordinator for both modes.
+
+### Startup
+
+`_startup_init()` runs on a short timer after the dialog opens. It is intentionally lightweight:
+
+- Sets the output directory from `QSettings`.
+- Populates the CRS combo by reading `*.geopack.json` files directly with `json.load()` — no `georef_core` import needed.
+- Checks for an existing result in the output folder.
+
+The heavy AI pipeline import is deferred to `_load_advanced_modules()`, which is called only when the user selects Advanced Mode.
+
+### Mode switching
+
+`_on_mode_changed(btn)` handles the radio button toggle:
+
+- Switching to Simple Mode saves the preference and updates the info label. No imports.
+- Switching to Advanced Mode calls `_load_advanced_modules()`, which shows a 1/3 → 2/3 → 3/3 progress display with `QApplication.processEvents()` between steps.
+
+The selected mode is persisted in `QSettings` under `run/simple_mode`.
+
+### Run dispatch
+
+`_run()` checks `self._radio_simple.isChecked()`:
+
+- **Simple Mode** — calls `_SimpleWorker(self._run_simple_mode_inline)`. The worker runs the callable in a `QThread`, captures stdout to `run.log`, emits `finished` when done.
+- **Advanced Mode** — calls `_Worker(ag.run_georef, ...)`. Identical thread pattern used before Simple Mode was added.
+
+### Training and review guards
+
+All methods that touch `georef_core` persistence, training, or review are guarded at entry:
+
+```python
+if self._radio_simple.isChecked():
+    return
+```
+
+This applies to `_save_review`, `_log_library_accuracy`, `_export_training_dataset`, and `_retrain_ranker`. In Simple Mode none of these produce dialogs or errors.
+
+## adjustment_tool.py structure
+
+`adjustment_tool.py` contains two main classes plus helpers.
+
+### _CollapsibleSection
+
+A `QWidget` with a flat checkable `QPushButton` header showing ▶ (collapsed) or ▼ (expanded) and a title. Clicking the header toggles the visibility of a content `QWidget`. Used for the North Arrow and GCP Correction sections in `_AdjustmentPanel`.
+
+### _AdjustmentPanel layout (top to bottom)
+
+The panel is embedded in the scrollable area of the Adjustment tab. The action buttons (Reset / Cancel / Accept) are **not** in the panel — they live in a fixed footer below the scroll area in `dialog.py` so they are always visible.
+
+Panel layout order:
+
+1. **Display row** (compact, single line) — Opacity slider + percentage label | Fast / Full TIFF radio buttons.
+2. **Delta label** (single line) — `ΔE: +0.0 m   ΔN: +0.0 m   Δrot: +0.000°   Rot: +0.000°`. Updated by `update_delta()` on every pose change.
+3. **Mode hint** — short grey text describing canvas interactions.
+4. **Position & Rotation** `QGroupBox` — Center E/N spinboxes, Rotation spinbox, Uniform Scale spinbox, Scale X/Y spinboxes.
+5. **North Arrow** `_CollapsibleSection` (collapsed by default) — thumbnail picker + measured angle label + Apply to Rotation button.
+6. **GCP Correction** `_CollapsibleSection` (collapsed by default) — GCP table, pick/stop/remove/clear buttons, warp combo, Apply GCP Correction button.
+
+### Adjustment tab footer (dialog.py)
+
+The Adjustment tab layout in `dialog.py` is structured as:
+
+```
+adjust_layout (QVBoxLayout on _tab_adjust)
+├── _adjust_scroll  ← scrollable, contains _AdjustmentPanel
+├── separator line
+└── adj_footer_row  ← fixed, never scrolls
+    [↺ Reset]  [✕ Cancel]  ——stretch——  [✓ Accept]
+```
+
+The footer buttons are disabled when no adjustment session is active and re-enabled (with fresh signal connections) each time `_show_adjustment_tab()` is called. They proxy to `panel.btn_reset.click`, `panel.btn_cancel.click`, and `panel.btn_accept.click`.
+
+### Run tab footer (dialog.py)
+
+Similarly, the Run tab places its action buttons in a fixed non-scrolling footer below the log area:
+
+```
+run_outer_layout (QVBoxLayout on _tab_run)
+├── _run_scroll  ← scrollable, contains setup form + log
+├── separator line
+└── row_btn  ← fixed, never scrolls
+    [▶ Run]  [⏹ Stop]  [Clear Log]  ——stretch——  [Open Output Folder]  [Close]
+```
+
+## Advanced Mode pipeline
 
 ```mermaid
 flowchart TD
@@ -26,114 +164,63 @@ flowchart TD
     F4 --> G
     F5 --> G
 
-    G --> H[Georeferencing Engine<br/>QGIS / GDAL transform]
-    H --> I[Georeferenced Output<br/>GeoTIFF]
+    G --> H[Georeferencing Engine<br/>GDAL transform]
+    H --> I[GeoTIFF Output]
 
-    I --> J[User Review]
-    J --> J1[Accept]
-    J --> J2[Reject]
-    J --> J3[Manual Adjustment]
-
-    J1 --> K[Persistence / Review Library]
-    J2 --> K
-    J3 --> K
-
-    K --> L[Future Reuse / Training]
+    I --> J[Adjustment Tool]
+    J --> K[Accept / Adjust]
+    K --> L[Persistence / Review Library]
     L -. improves .-> F
     L -. improves .-> G
 ```
 
-## System objective
+The QGIS plugin invokes the pipeline through `auto_georeference.run_georef()`. The modular pipeline implementation is in `georef_core/pipeline.py`.
 
-The plugin is designed to automate as much of the plan georeferencing workflow as is practical inside QGIS without removing operator control. The target input is engineering plans where coordinate evidence may be partial, noisy, rotated, or embedded in mixed sources such as scanned rasters, vector PDFs, title blocks, and reference-map context.
+## Key design decisions
 
-## Processing model
+### Simple Mode uses PNG as intermediate format
 
-The current system is a staged pipeline.
+PyMuPDF's `fitz.Pixmap.save()` supports PNG, JPEG, and PSD but not TIFF. The intermediate render is therefore saved as PNG, which GDAL reads without issue for the subsequent `CreateCopy()` call. Attempting to save a `.tif` from fitz raises a runtime error.
 
-1. Ingest reads TIFF metadata or renders PDF input into a raster working file.
-2. Text extraction combines PDF text layers, when available, with OCR output.
-3. Vision analysis extracts higher-level context such as scale, plan type, title-block fields, and location clues.
-4. Structured hint extraction converts OCR and title-block output into normalized location signals such as addresses, road references, parcels, stations, and landmarks.
-5. Candidate generation assembles potential geographic seeds from coordinates, geocoded addresses, parcel references, prior reviewed cases, and heuristic fallbacks.
-6. Validation and refinement evaluate top candidates against configured map sources and produce the final georeferenced raster.
-7. Review persists accept, reject, and adjustment outcomes so later runs can reuse verified information.
+### Lazy import of advanced modules
 
-This model is reflected in the modular pipeline implementation in `AI_georef_plugin/georef_core/pipeline.py`, while the QGIS plugin still invokes the legacy orchestration surface in `AI_georef_plugin/auto_georeference.py`.
+All `georef_core` and `auto_georeference` imports are deferred to `_load_advanced_modules()`. This keeps startup fast for Simple Mode users and avoids the `OPENAI_API_KEY` warning that the old code emitted at import time.
 
-## Architectural layout
+The CRS combo is populated by reading `*.geopack.json` files directly with `json.load()` so that Simple Mode can offer the full CRS list without touching `georef_core`.
 
-The codebase currently has two operational layers.
+### Training and review only in Advanced Mode
 
-- `AI_georef_plugin/auto_georeference.py`
-  The plugin-facing execution layer used by QGIS. It owns runtime integration, long-lived compatibility surfaces, and the end-to-end georeferencing flow exposed to the UI.
-- `AI_georef_plugin/georef_core/`
-  Reusable pipeline modules that isolate data structures, extraction helpers, candidate generation, ranking, persistence, review state, and map-source management.
-
-Key modules in `georef_core`:
-
-- `pipeline.py`
-  End-to-end modular pipeline assembly.
-- `ingest.py`, `extract_text.py`, `extract_vision.py`
-  Early-stage processing for source preparation and signal extraction.
-- `text_parsing.py`
-  OCR and PDF text normalization, merged text handling, scale extraction, and coordinate parsing.
-- `location_hints.py`
-  Structured extraction of site and office addresses, road codes, parcel references, and related location hints.
-- `candidate_generation.py`
-  Candidate seed creation and heuristic ranking inputs.
-- `ranker.py`, `ranker_training.py`
-  Learned reranking and training support.
-- `library.py`, `review.py`, `persistence.py`
-  Review lifecycle and persistence of accepted results.
-
-## Main design tradeoffs
+Simple Mode does not produce case bundles, so all persistence, review, and training code is gated by `self._radio_simple.isChecked()` returning `False`. This avoids confusing error dialogs about missing `georef_core` modules when the user never intended to use the AI pipeline.
 
 ### Hybrid AI and deterministic GIS
 
-The system uses AI for tasks that are difficult to solve reliably with fixed parsing alone, especially title-block interpretation and ambiguous visual context. Geospatial transformations, reprojection, candidate evaluation, and final raster output remain deterministic.
+The Advanced Mode pipeline uses AI (GPT-4o vision) for tasks that are difficult to solve with fixed parsing — especially title-block interpretation and ambiguous visual context. Geospatial transforms, reprojection, candidate evaluation, and final raster output are deterministic GDAL operations. This makes the output inspectable and debuggable even when the AI step infers an unexpected result.
 
-Tradeoff:
-This improves coverage on messy plans, but introduces an external dependency and some non-determinism in interpretation. The deterministic stages are kept explicit so the final output remains inspectable and debuggable.
+### Multiple weak signals
 
-### Assistive automation over full automation
-
-The plugin is designed to help operators reach a correct result faster, not to hide the decision path completely. Accept, reject, and manual adjustment are normal parts of the workflow.
-
-Tradeoff:
-This keeps the tool usable in production settings where plans vary widely in quality, but it means the system optimizes for reviewable automation rather than a one-click guarantee.
-
-### Multiple weak signals instead of one dominant signal
-
-Plans do not always contain clean coordinate grids. Some runs depend more heavily on addresses, parcel references, title-block text, prior reviewed cases, or map matching.
-
-Tradeoff:
-The pipeline is more resilient across input types, but candidate generation and ranking become more involved because several imperfect signals must be reconciled rather than a single source of truth being trusted blindly.
+Plans do not always contain clean coordinate grids. The candidate generation stage keeps several hypotheses from coordinates, addresses, parcel references, and prior reviewed cases alive until WMS validation can distinguish them. This improves coverage across input types at the cost of more complex ranking logic.
 
 ### Regional configuration through geopacks
 
-CRS bounds, WMS sources, and related lookup data are externalized through geopacks rather than duplicated in each feature path.
+CRS bounds, WMS sources, and lookup data are stored in `.geopack.json` files rather than hard-coded. This keeps regional behaviour configurable without code changes. The shipped experience is strongest in NRW; other regions need a matching geopack.
 
-Tradeoff:
-This keeps regional behavior configurable and easier to extend, but it also means the shipped experience is strongest in the configured regions, especially NRW.
+## Threading model
 
-## Evidence handling and error tolerance
+Both Simple and Advanced Mode run their georeferencing work in a `QThread`-based worker to keep the QGIS UI responsive.
 
-The pipeline is designed around imperfect evidence.
+- `_SimpleWorker` — generic: takes a callable, runs it in a thread, captures `print()` to `run.log`, emits `finished(success, message)`.
+- `_Worker` — Advanced Mode specific: wraps `ag.run_georef()`, handles the existing signal protocol used by the original pipeline.
 
-- PDF text and OCR are merged because either source can be incomplete on its own.
-- Address extraction distinguishes office and site addresses because title blocks often include both.
-- Candidate generation keeps several hypotheses alive long enough for validation rather than committing too early.
-- Manual review remains part of the intended operating model because not every plan can be resolved safely from automation alone.
+Both workers connect to the same `_on_finished()` slot in the dialog, which re-enables the Run button, fires the post-run adjustment launch, and calls `_set_review_buttons_enabled()` (a no-op stub in the current build).
 
-## Verification approach
+## Test coverage
 
-The repository includes lightweight unit coverage for extracted pure parsing logic in `tests/test_text_parsing.py`. The current tests cover:
+Lightweight unit tests live in `tests/test_text_parsing.py` and cover the pure parsing logic in `georef_core`:
 
-- scale extraction from noisy text
+- Scale extraction from noisy text
 - OCR and PDF text merging
-- coordinate parsing
-- separation of site and office address hints
-- road-code extraction and normalization
+- Coordinate parsing
+- Site and office address separation
+- Road code extraction and normalization
 
-These tests do not replace end-to-end validation inside QGIS, but they do provide regression coverage for the parsing and hint-extraction logic that now lives in modular form.
+These do not replace end-to-end validation inside QGIS but provide regression coverage for the parsing and hint-extraction modules.
